@@ -12,4 +12,4 @@ All notable changes to this project will be documented in this file.
 - English (`en`) default web UI with built-in Chinese (`zh-CN`) switcher (`?lang=`, cookie persistence, `lang` option, and `REX_MD_PREVIEW_LANG`).
 - Security hardening: Pandoc `--sandbox` + `bin/escape_raw_html.lua`, allowlist HTML/MathML sanitizer (tag balancing, untrusted class/ID stripping, remote images converted to links), per-response CSP nonce (`img-src 'self' data:`), `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, UTF-8 byte token comparison, `view` parameter validation, and consistent `403` target whitelist checks.
 - Safe `install.sh` (only deletes known plugin files, preserves non-empty state directories and unrelated symlinks, skips self-symlinks, refuses to overwrite non-symlink directories).
-- Companion documentation (`README.zh-CN.md`, `SECURITY.md`, `CONTRIBUTING.md`), GitHub Actions CI (`permissions: contents: read`, explicit `shellcheck` install), and issue/PR templates.
+- Companion documentation (`README.zh-CN.md`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`) and issue/PR templates.

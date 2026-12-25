@@ -168,8 +168,10 @@ local function ios_shown_block(ctx, deps)
   end
 
   local win_focused = {}
+  local active_win = nil
   local view = get_view(ctx.session_id)
   if type(view) == "table" then
+    active_win = view.active_window_id
     for _, w in ipairs(view.windows or {}) do
       if w.window_id and w.focused_block_id then
         win_focused[w.window_id] = w.focused_block_id
@@ -177,13 +179,16 @@ local function ios_shown_block(ctx, deps)
     end
   end
 
-  -- 1. If ctx.block_id is in the same window as the most recently sized pane,
-  --    was actually sized by this iOS client, and differs from the server's
-  --    shared focused_block_id, Rex iOS explicitly supplied a client-local pane.
-  if ctx.block_id and block_win[ctx.block_id] and desired_at[ctx.block_id]
-    and newest_bid and block_win[ctx.block_id] == block_win[newest_bid] then
+  -- 1. If ctx.block_id is a placed terminal block that differs from the server's
+  --    shared focus (either another pane in the same window or a different window
+  --    from active_window_id), Rex iOS explicitly supplied a client-local pane.
+  --    Trust it even when another window has a newer size.desired timestamp
+  --    (e.g. a Mac-owned tab whose 52x40 entry did not refresh on tab switch).
+  if ctx.block_id and block_win[ctx.block_id] then
     local wid = block_win[ctx.block_id]
-    if wid and win_focused[wid] and win_focused[wid] ~= ctx.block_id then
+    local differs_in_win = wid and win_focused[wid] and win_focused[wid] ~= ctx.block_id
+    local differs_from_active_win = active_win and wid ~= active_win
+    if (differs_in_win and desired_at[ctx.block_id]) or differs_from_active_win then
       return ctx.block_id
     end
   end

@@ -81,11 +81,11 @@ local ios = "client:ios"
 local mac = "client:mac"
 local sid = "session:s1"
 
-local function run_case(ctx, blocks, sizes, windows)
+local function run_case(ctx, blocks, sizes, windows, active_window_id)
   return mod._ios_shown_block(ctx, {{
     list_blocks = function() return {{ blocks = blocks }} end,
     get_size = function(_, bid) return sizes[bid] end,
-    get_view = function() return {{ windows = windows }} end,
+    get_view = function() return {{ windows = windows, active_window_id = active_window_id }} end,
   }})
 end
 
@@ -166,6 +166,26 @@ local b5 = run_case(
   {{ {{ window_id = "win:1", focused_block_id = "block:right" }} }}
 )
 assert(b5 == "block:left", "case5 expected block:left, got " .. tostring(b5))
+
+-- Case 6: Cross-window client-local ctx.block_id (Mac-owned tab keeps stale size.desired while
+-- another window marked active_window_id has a newer iOS size.desired timestamp)
+local b6 = run_case(
+  {{ session_id = sid, client_id = ios, block_id = "block:cur_tab" }},
+  {{
+    {{ block_id = "block:cur_tab", owner = mac, placement = "placed", window_id = "win:cur", creator_name = "com.superlogical.terminal" }},
+    {{ block_id = "block:other_tab", owner = ios, placement = "placed", window_id = "win:other", creator_name = "com.superlogical.terminal" }},
+  }},
+  {{
+    ["block:cur_tab"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T10:42:19-08:00" }}, {{ client_id = mac, updated_at = "2026-12-25T10:31:54-08:00" }} }} }},
+    ["block:other_tab"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T11:02:27-08:00" }} }} }},
+  }},
+  {{
+    {{ window_id = "win:cur", focused_block_id = "block:cur_tab" }},
+    {{ window_id = "win:other", focused_block_id = "block:other_tab" }},
+  }},
+  "win:other"
+)
+assert(b6 == "block:cur_tab", "case6 expected block:cur_tab, got " .. tostring(b6))
 
 return {{ ok = true }}
 """
