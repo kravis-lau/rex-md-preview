@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a bug in rex-md-preview
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please **do not** paste preview URLs containing `?token=`, API keys, or unredacted personal transcripts.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open agent session in Rex
+        2. Run Markdown Preview
+        3. See error...
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Agent
+      options:
+        - agy
+        - claude
+        - codex
+        - opencode
+        - pi
+        - N/A (plain shell / lifecycle)
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: macOS version, Rex / Rex for iOS version, Python version, Pandoc version.
+      placeholder: macOS 15.x, Rex x.y.z, Python 3.9.6, Pandoc 3.x
+    validations:
+      required: true
