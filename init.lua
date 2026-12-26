@@ -179,16 +179,16 @@ local function ios_shown_block(ctx, deps)
     end
   end
 
-  -- 1. If ctx.block_id is a placed terminal block that differs from the server's
-  --    shared focus (either another pane in the same window or a different window
-  --    from active_window_id), Rex iOS explicitly supplied a client-local pane.
-  --    Trust it even when another window has a newer size.desired timestamp
-  --    (e.g. a Mac-owned tab whose 52x40 entry did not refresh on tab switch).
+  -- 1. If ctx.block_id is a placed terminal block that was already sized by this
+  --    iOS client (or belongs to a different window than active_window_id), trust
+  --    it directly. Switching back to an already-sized pane/tab (e.g. a Mac-owned
+  --    pane or sibling split pane whose 52x40 entry does not refresh on switch)
+  --    leaves another pane with a newer size.desired timestamp even when
+  --    ctx.block_id matches active_window_id and win_focused[wid].
   if ctx.block_id and block_win[ctx.block_id] then
     local wid = block_win[ctx.block_id]
-    local differs_in_win = wid and win_focused[wid] and win_focused[wid] ~= ctx.block_id
     local differs_from_active_win = active_win and wid ~= active_win
-    if (differs_in_win and desired_at[ctx.block_id]) or differs_from_active_win then
+    if desired_at[ctx.block_id] or differs_from_active_win then
       return ctx.block_id
     end
   end

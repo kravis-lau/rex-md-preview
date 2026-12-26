@@ -66,6 +66,47 @@ class TestResumeParsing(unittest.TestCase):
         self.assertEqual(agent, "opencode")
         self.assertEqual(sid, "ses_abc123XYZ")
 
+    def test_resume_records_prefer_fg_pid_and_reject_stale_mismatch(self):
+        # Multiple records: prefer owner.pid matching foreground process.
+        agent, sid, cwd = open_preview._from_resume_records(
+            [
+                {
+                    "chosen": True,
+                    "owner": {"pid": 111},
+                    "program": "claude",
+                    "command": ["claude", "--resume", "11111111-1111-1111-1111-111111111111"],
+                },
+                {
+                    "chosen": False,
+                    "owner": {"pid": 222},
+                    "program": "agy",
+                    "cwd": "/work/live",
+                    "command": ["agy", "--conversation", "22222222-2222-2222-2222-222222222222"],
+                },
+            ],
+            fg_pid=222,
+            fg_agent="agy",
+        )
+        self.assertEqual(agent, "agy")
+        self.assertEqual(sid, "22222222-2222-2222-2222-222222222222")
+        self.assertEqual(cwd, "/work/live")
+
+        # Stale resume record for a different agent must not shadow current foreground agent.
+        agent2, sid2, _ = open_preview._from_resume_records(
+            [
+                {
+                    "chosen": True,
+                    "owner": {"pid": 999},
+                    "program": "claude",
+                    "command": ["claude", "--resume", "33333333-3333-3333-3333-333333333333"],
+                }
+            ],
+            fg_pid=444,
+            fg_agent="agy",
+        )
+        self.assertIsNone(agent2)
+        self.assertIsNone(sid2)
+
 
 class TestIosPaneResolution(unittest.TestCase):
     def test_ios_shown_block_handles_split_panes_and_multitab(self):
@@ -104,7 +145,8 @@ local b1 = run_case(
 )
 assert(b1 == "block:left", "case1 expected block:left, got " .. tostring(b1))
 
--- Case 2: Split window, iOS sized both panes, left is strictly newer while Mac focused right
+-- Case 2: Split window, iOS sized both panes; ctx.block_id is already iOS-sized so
+-- switching back to it without refreshing size.desired must still keep ctx.block_id
 local b2 = run_case(
   {{ session_id = sid, client_id = ios, block_id = "block:right" }},
   {{
@@ -115,9 +157,10 @@ local b2 = run_case(
     ["block:left"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T06:55:10-08:00" }} }} }},
     ["block:right"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T06:50:00-08:00" }} }} }},
   }},
-  {{ {{ window_id = "win:1", focused_block_id = "block:right" }} }}
+  {{ {{ window_id = "win:1", focused_block_id = "block:right" }} }},
+  "win:1"
 )
-assert(b2 == "block:left", "case2 expected block:left, got " .. tostring(b2))
+assert(b2 == "block:right", "case2 expected block:right, got " .. tostring(b2))
 
 -- Case 3: Split window, Rex iOS explicitly passes client-local ctx.block_id differing from server focus
 local b3 = run_case(
@@ -134,7 +177,7 @@ local b3 = run_case(
 )
 assert(b3 == "block:left", "case3 expected block:left, got " .. tostring(b3))
 
--- Case 4: Multi-tab switch on iOS (ctx.block_id stuck in old tab win:1, iOS now viewing win:2)
+-- Case 4: Multi-tab switch back to tab1 without refreshing size.desired must still trust ctx.block_id
 local b4 = run_case(
   {{ session_id = sid, client_id = ios, block_id = "block:tab1" }},
   {{
@@ -148,9 +191,10 @@ local b4 = run_case(
   {{
     {{ window_id = "win:1", focused_block_id = "block:tab1" }},
     {{ window_id = "win:2", focused_block_id = "block:tab2" }},
-  }}
+  }},
+  "win:1"
 )
-assert(b4 == "block:tab2", "case4 expected block:tab2, got " .. tostring(b4))
+assert(b4 == "block:tab1", "case4 expected block:tab1, got " .. tostring(b4))
 
 -- Case 5: Mac temporarily reclaimed owner on left pane while iOS still owns never-sized right pane
 local b5 = run_case(
@@ -186,6 +230,29 @@ local b6 = run_case(
   "win:other"
 )
 assert(b6 == "block:cur_tab", "case6 expected block:cur_tab, got " .. tostring(b6))
+
+-- Case 7: Regression for active_window_id matching ctx.block_id's window AND win_focused
+-- matching ctx.block_id, where Mac owns the pane (stale iOS timestamp) while a sibling pane
+-- and another tab have newer iOS size.desired timestamps.
+local b7 = run_case(
+  {{ session_id = sid, client_id = ios, block_id = "block:target" }},
+  {{
+    {{ block_id = "block:target", owner = mac, placement = "placed", window_id = "win:195", creator_name = "com.superlogical.terminal" }},
+    {{ block_id = "block:sibling", owner = nil, placement = "placed", window_id = "win:195", creator_name = "com.superlogical.terminal" }},
+    {{ block_id = "block:other", owner = mac, placement = "placed", window_id = "win:193", creator_name = "com.superlogical.terminal" }},
+  }},
+  {{
+    ["block:target"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T12:26:15.077012-08:00" }}, {{ client_id = mac, updated_at = "2026-12-25T06:06:54-08:00" }} }} }},
+    ["block:sibling"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T12:26:53.029488-08:00" }} }} }},
+    ["block:other"] = {{ desired = {{ {{ client_id = ios, updated_at = "2026-12-25T12:27:42.656137-08:00" }} }} }},
+  }},
+  {{
+    {{ window_id = "win:195", focused_block_id = "block:target" }},
+    {{ window_id = "win:193", focused_block_id = "block:other" }},
+  }},
+  "win:195"
+)
+assert(b7 == "block:target", "case7 expected block:target, got " .. tostring(b7))
 
 return {{ ok = true }}
 """
@@ -811,11 +878,22 @@ class TestSecurityAndHttp(unittest.TestCase):
                     self.assertIn("单轮", page_zh)
                     self.assertIn("分享", page_zh)
                     self.assertIn("rex_md_preview_lang=zh-CN", set_cookie)
+                    self.assertIn("Max-Age=31536000", set_cookie)
                     req_cookie = urllib.request.Request(
                         url_view, headers={"Cookie": "rex_md_preview_lang=zh-CN"}
                     )
                     with urllib.request.urlopen(req_cookie, timeout=3) as resp_ck:
                         self.assertIn('<html lang="zh-CN">', resp_ck.read().decode("utf-8"))
+
+                    # 4b2) view=auto emits localStorage view redirect and process toggle script
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/view?token={token}&agent=claude&target={q_target}&view=auto",
+                        timeout=3,
+                    ) as resp_auto:
+                        page_auto = resp_auto.read().decode("utf-8")
+                    self.assertIn("localStorage.getItem('rex_md_preview_process')", page_auto)
+                    self.assertIn("localStorage.getItem('rex_md_preview_view')", page_auto)
+                    self.assertNotIn("sessionStorage", page_auto)
 
                     # 4c) /api/state and /view reject targets outside allowed roots with 403
                     for path in (
@@ -1689,6 +1767,159 @@ class TestHtmlSanitization(unittest.TestCase):
             server._sanitize_html('<input type="checkbox" checked="">'),
             '<input type="checkbox" checked="" disabled="" />',
         )
+
+    def test_local_storage_prefs_js(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available")
+        harness = r"""
+const fs = require('fs');
+const vm = require('vm');
+const js = fs.readFileSync(process.argv[2], 'utf8');
+const store = {};
+const mkEl = (tag, attrs = {}) => {
+  const listeners = {};
+  const cls = new Set();
+  return {
+    tagName: tag.toUpperCase(),
+    textContent: '',
+    innerHTML: '',
+    disabled: false,
+    href: '',
+    checked: false,
+    value: '',
+    style: {},
+    parentElement: { style: {} },
+    children: [],
+    classList: {
+      add: (c) => cls.add(c),
+      remove: (c) => cls.delete(c),
+      toggle: (c, on) => on === undefined ? (cls.has(c) ? (cls.delete(c), false) : (cls.add(c), true)) : (on ? cls.add(c) : cls.delete(c)),
+      contains: (c) => cls.has(c),
+    },
+    getAttribute: (k) => k in attrs ? attrs[k] : null,
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    hasAttribute: (k) => k in attrs,
+    addEventListener: (ev, fn) => { (listeners[ev] ||= []).push(fn); },
+    dispatch: async (ev, e = {}) => { for (const fn of (listeners[ev] || [])) await fn(e); },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    prepend: () => {},
+    appendChild: () => {},
+    replaceChildren: () => {},
+    closest: () => null,
+    getBoundingClientRect: () => ({ top: 100 }),
+    focus: () => {},
+    select: () => {},
+  };
+};
+const procBtn = mkEl('button');
+const openBtn = mkEl('button');
+const tmplStd = mkEl('button', { 'data-tmpl': 'standard' }); tmplStd.textContent = 'Standard';
+const tmplClean = mkEl('button', { 'data-tmpl': 'clean' }); tmplClean.textContent = 'Clean';
+const scopeOne = mkEl('button', { 'data-scope': 'one' });
+const scopeAll = mkEl('button', { 'data-scope': 'all' });
+const mdSheet = mkEl('div');
+mdSheet.querySelectorAll = (sel) => sel === '[data-tmpl]' ? [tmplStd, tmplClean] : (sel === '[data-scope]' ? [scopeOne, scopeAll] : []);
+mdSheet.querySelector = (sel) => sel.includes('clean') ? tmplClean : tmplStd;
+const viewAllLink = mkEl('a', { 'data-view': 'all' });
+const optThinking = mkEl('input');
+const optTools = mkEl('input');
+const optRedact = mkEl('input');
+
+const els = {
+  'btn-process': procBtn,
+  'md-sheet': mdSheet,
+  'btn-copy-md': openBtn,
+  'md-preview': mkEl('pre'),
+  'md-stats': mkEl('span'),
+  'tmpl-desc': mkEl('p'),
+  'btn-md-copy-now': mkEl('button'),
+  'btn-md-download': mkEl('a'),
+  'opt-thinking': optThinking,
+  'opt-tools': optTools,
+  'opt-redact': optRedact,
+  'secret-badge': mkEl('span'),
+  'opt-row-proc': mkEl('span'),
+  'toast': mkEl('div'),
+};
+const bodyCls = new Set();
+const ctx = {
+  window: {
+    __REX_PREVIEW__: { exportBaseUrl: '/api/export.md?token=t', viewMode: 'one', curTurn: 2 },
+    __REX_I18N__: { tmpl_desc_standard: 's', tmpl_desc_clean: 'c', tmpl_desc_obsidian: 'o', tmpl_desc_handoff: 'h', preview_stats: '{lines}', copied_template: '{name}', preview_failed: 'fail' },
+    scrollY: 0, innerHeight: 800, isSecureContext: true,
+    addEventListener: () => {},
+  },
+  document: {
+    hidden: false,
+    body: { classList: { add: (c) => bodyCls.add(c), remove: (c) => bodyCls.delete(c), toggle: (c, on) => on ? bodyCls.add(c) : bodyCls.delete(c), contains: (c) => bodyCls.has(c) } },
+    getElementById: (id) => els[id] || null,
+    querySelectorAll: (sel) => sel === '.doc-actions .segmented a[data-view]' ? [viewAllLink] : [],
+    querySelector: () => null,
+    createElement: (tag) => mkEl(tag),
+    addEventListener: () => {},
+    execCommand: () => true,
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+  localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); } },
+  sessionStorage: { getItem: () => { throw new Error('sessionStorage must not be used'); }, setItem: () => { throw new Error('sessionStorage must not be used'); } },
+  getComputedStyle: () => ({ top: '0', transform: 'none', overflowY: 'visible' }),
+  matchMedia: () => ({ matches: false }),
+  MutationObserver: class { observe() {} },
+  ResizeObserver: class { observe() {} },
+  fetch: async () => ({ ok: true, json: async () => ({ markdown: 'MD', lines: 1, chars: 2, approx_tokens: 1, secrets_found: 0, redacted: false }) }),
+  setTimeout, clearTimeout,
+  URL, URLSearchParams, console,
+};
+vm.runInNewContext(js, ctx);
+(async () => {
+  // Manual process toggle writes localStorage.
+  await procBtn.dispatch('click');
+  if (store.rex_md_preview_process !== '1') throw new Error('process mode not saved to localStorage');
+
+  // View preference persists to localStorage.
+  await viewAllLink.dispatch('click');
+  if (store.rex_md_preview_view !== 'all') throw new Error('view mode not saved to localStorage');
+
+  // Export preferences persist across reopening the share sheet.
+  await openBtn.dispatch('click');
+  optThinking.checked = false;
+  await optThinking.dispatch('change');
+  optTools.checked = false;
+  await optTools.dispatch('change');
+  optRedact.checked = true;
+  await optRedact.dispatch('change');
+  await scopeAll.dispatch('click');
+  optThinking.checked = true;
+  optTools.checked = true;
+  optRedact.checked = false;
+  await openBtn.dispatch('click');
+  if (optThinking.checked !== false || optTools.checked !== false || optRedact.checked !== true) {
+    throw new Error('export checkbox preferences were not restored from localStorage');
+  }
+  if (!scopeAll.classList.contains('active')) throw new Error('export scope was not restored');
+  // Switching to a different template applies its defaults and persists them.
+  await tmplClean.dispatch('click');
+  if (store.rex_md_preview_template !== 'clean') throw new Error('template not saved');
+  if (store.rex_md_preview_export_thinking !== '0' || store.rex_md_preview_export_tools !== '0') {
+    throw new Error('template switch defaults not persisted');
+  }
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        with tempfile.TemporaryDirectory() as td:
+            js_path = Path(td) / "page.js"
+            h_path = Path(td) / "harness_prefs.js"
+            js_path.write_text(server.PAGE_JS, encoding="utf-8")
+            h_path.write_text(harness, encoding="utf-8")
+            res = subprocess.run(
+                [node_bin, str(h_path), str(js_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr or res.stdout)
 
     def test_export_copy_disables_while_refresh_pending_or_failed(self):
         node_bin = shutil.which("node")

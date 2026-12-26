@@ -3005,7 +3005,7 @@ PAGE_JS = r"""
     });
   }
 
-  // Toggle process (thinking & tool calls); remembered across reloads
+  // Toggle process (thinking & tool calls); remembered across sessions via localStorage
   const procBtn = document.getElementById('btn-process');
   let onProcessToggle = () => {};
   if (procBtn) {
@@ -3014,15 +3014,25 @@ PAGE_JS = r"""
       procBtn.classList.toggle('active', on);
       procBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     };
-    try { setProcess(sessionStorage.getItem('rex_md_preview_process') === '1'); } catch (_) {}
+    try { setProcess(localStorage.getItem('rex_md_preview_process') === '1'); } catch (_) {}
     procBtn.addEventListener('click', () => {
       const on = !document.body.classList.contains('show-process');
       document.body.classList.add('process-anim');
       setProcess(on);
-      try { sessionStorage.setItem('rex_md_preview_process', on ? '1' : '0'); } catch (_) {}
+      try { localStorage.setItem('rex_md_preview_process', on ? '1' : '0'); } catch (_) {}
       onProcessToggle();
     });
   }
+
+  // Persist Single / All view mode choice
+  document.querySelectorAll('.doc-actions .segmented a[data-view]').forEach((link) => {
+    link.addEventListener('click', () => {
+      const v = link.getAttribute('data-view');
+      if (v === 'one' || v === 'all') {
+        try { localStorage.setItem('rex_md_preview_view', v); } catch (_) {}
+      }
+    });
+  });
 
   // Copy resume command button
   const resumeBtn = document.getElementById('btn-copy-resume');
@@ -3210,15 +3220,47 @@ PAGE_JS = r"""
   };
 
   if (mdSheet && openMdBtn && meta && meta.exportBaseUrl) {
+    const readPref = (k) => {
+      try { return localStorage.getItem(k); } catch (_) { return null; }
+    };
+    const writePref = (k, v) => {
+      try { localStorage.setItem(k, v); } catch (_) {}
+    };
+    const templateDefaults = (tmpl) => {
+      if (tmpl === 'clean') return { thinking: false, tools: false };
+      if (tmpl === 'handoff') return { thinking: true, tools: true };
+      return { thinking: true, tools: true };
+    };
+
     let curTemplate = 'standard';
-    try {
-      const saved = localStorage.getItem('rex_md_preview_template');
-      if (saved && TMPL_DESC[saved]) curTemplate = saved;
-    } catch (_) {}
+    const savedTmpl = readPref('rex_md_preview_template');
+    if (savedTmpl && TMPL_DESC[savedTmpl]) curTemplate = savedTmpl;
     let curScope = meta.viewMode === 'all' ? 'all' : 'one';
+    const savedScope = readPref('rex_md_preview_export_scope');
+    if (savedScope === 'one' || savedScope === 'all') curScope = savedScope;
     let lastRenderedMd = '';
     let previewReady = false;
     let fetchSeq = 0;
+
+    function restoreExportOptions() {
+      const st = readPref('rex_md_preview_template');
+      if (st && TMPL_DESC[st]) curTemplate = st;
+      const sc = readPref('rex_md_preview_export_scope');
+      curScope = (sc === 'one' || sc === 'all') ? sc : (meta.viewMode === 'all' ? 'all' : 'one');
+      const defs = templateDefaults(curTemplate);
+      const sTh = readPref('rex_md_preview_export_thinking');
+      const sTl = readPref('rex_md_preview_export_tools');
+      const sRd = readPref('rex_md_preview_export_redact');
+      if (optThinking) optThinking.checked = (sTh === '1' || sTh === '0') ? (sTh === '1') : defs.thinking;
+      if (optTools) optTools.checked = (sTl === '1' || sTl === '0') ? (sTl === '1') : defs.tools;
+      if (optRedact) optRedact.checked = sRd === '1';
+    }
+
+    function saveExportOptions() {
+      if (optThinking) writePref('rex_md_preview_export_thinking', optThinking.checked ? '1' : '0');
+      if (optTools) writePref('rex_md_preview_export_tools', optTools.checked ? '1' : '0');
+      if (optRedact) writePref('rex_md_preview_export_redact', optRedact.checked ? '1' : '0');
+    }
 
     function syncTemplateControls(resetDefaults) {
       mdSheet.querySelectorAll('[data-tmpl]').forEach((btn) => {
@@ -3233,15 +3275,10 @@ PAGE_JS = r"""
       }
       if (optRowProc) optRowProc.style.display = '';
       if (resetDefaults) {
-        if (curTemplate === 'clean') {
-          if (optThinking) optThinking.checked = false;
-          if (optTools) optTools.checked = false;
-        } else if (curTemplate === 'handoff') {
-          if (optTools) optTools.checked = true;
-        } else {
-          if (optThinking) optThinking.checked = true;
-          if (optTools) optTools.checked = true;
-        }
+        const defs = templateDefaults(curTemplate);
+        if (optThinking && curTemplate !== 'handoff') optThinking.checked = defs.thinking;
+        if (optTools) optTools.checked = defs.tools;
+        saveExportOptions();
       }
     }
 
@@ -3314,7 +3351,8 @@ PAGE_JS = r"""
     }
 
     openMdBtn.addEventListener('click', () => {
-      syncTemplateControls(true);
+      restoreExportOptions();
+      syncTemplateControls(false);
       mdSheet.classList.add('open');
       refreshExportPreview();
     });
@@ -3323,21 +3361,27 @@ PAGE_JS = r"""
 
     mdSheet.querySelectorAll('[data-tmpl]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        curTemplate = btn.getAttribute('data-tmpl') || 'standard';
-        try { localStorage.setItem('rex_md_preview_template', curTemplate); } catch (_) {}
-        syncTemplateControls(true);
+        const nextTemplate = btn.getAttribute('data-tmpl') || 'standard';
+        const changed = nextTemplate !== curTemplate;
+        curTemplate = nextTemplate;
+        writePref('rex_md_preview_template', curTemplate);
+        syncTemplateControls(changed);
         refreshExportPreview();
       });
     });
     mdSheet.querySelectorAll('[data-scope]').forEach((btn) => {
       btn.addEventListener('click', () => {
         curScope = btn.getAttribute('data-scope') || 'all';
+        writePref('rex_md_preview_export_scope', curScope);
         syncTemplateControls(false);
         refreshExportPreview();
       });
     });
     [optThinking, optTools, optRedact].forEach((cb) => {
-      if (cb) cb.addEventListener('change', () => refreshExportPreview());
+      if (cb) cb.addEventListener('change', () => {
+        saveExportOptions();
+        refreshExportPreview();
+      });
     });
 
     if (mdCopyAction) {
@@ -3904,8 +3948,8 @@ def _render_session_header_html(meta: Dict[str, Any], total: int, view_mode: str
     one_cls, all_cls = ("", "active") if view_mode == "all" else ("active", "")
     actions: List[str] = [
         f'<div class="segmented" role="group" aria-label="{html.escape(_tr(lang, "display_scope"))}">'
-        f'<a class="{one_cls}" href="{link_fn("one")}">{html.escape(_tr(lang, "view_single"))}</a>'
-        f'<a class="{all_cls}" href="{link_fn("all")}">{html.escape(_tr(lang, "view_all"))}</a>'
+        f'<a class="{one_cls}" data-view="one" href="{link_fn("one")}">{html.escape(_tr(lang, "view_single"))}</a>'
+        f'<a class="{all_cls}" data-view="all" href="{link_fn("all")}">{html.escape(_tr(lang, "view_all"))}</a>'
         "</div>"
     ]
     if view_mode == "all":
@@ -4036,6 +4080,7 @@ def _build_session_page(
     view_mode: str,
     turn_param: Optional[int],
     *,
+    view_is_auto: bool = False,
     lang: str = "en",
     nonce: str = "",
 ) -> str:
@@ -4100,6 +4145,14 @@ def _build_session_page(
         "target": target,
     }).replace("</", "<\\/")
 
+    early_script = "try { if (localStorage.getItem('rex_md_preview_process') === '1') document.body.classList.add('show-process'); } catch (_) {}"
+    if view_is_auto:
+        early_script += (
+            " try { if (localStorage.getItem('rex_md_preview_view') === 'all') {"
+            " const u = new URL(location.href); u.searchParams.set('view', 'all'); location.replace(u.toString());"
+            " } } catch (_) {}"
+        )
+
     header_card_html = _render_session_header_html(meta, total, view_mode, link, lang=lang) if total > 0 else ""
     search_bar_html = ""
     if view_mode == "all" and total > 0:
@@ -4127,7 +4180,7 @@ def _build_session_page(
 <style>{PAGE_CSS}</style>
 </head>
 <body>
-<script{nonce_attr}>try {{ if (sessionStorage.getItem('rex_md_preview_process') === '1') document.body.classList.add('show-process'); }} catch (_) {{}}</script>
+<script{nonce_attr}>{early_script}</script>
 <nav class="pill-dock" aria-label="{html.escape(_tr(lang, "session_toolbar"))}">
   <div class="pill-island">
     <div class="tb-group tb-lead"><a class="pill-btn" id="btn-sessions" href="{sessions_href}" title="{html.escape(_tr(lang, "all_sessions"))}" aria-label="{html.escape(_tr(lang, "all_sessions"))}">{_icon("list")}</a></div>
@@ -4174,7 +4227,7 @@ def _build_sessions_page(token: str, *, lang: str = "en", nonce: str = "") -> st
     for it in items:
         href = (
             f"/view?token={tok_q}&agent={urllib.parse.quote(it['agent'])}"
-            f"&target={urllib.parse.quote(it['target'])}&view=one"
+            f"&target={urllib.parse.quote(it['target'])}&view=auto"
         )
         search = f"{it['agent']} {it['title']} {it.get('cwd', '')} {it['sid']}"
         rows.append(
@@ -4254,13 +4307,16 @@ def _make_handler(expected_token: str, runtime: Optional[Dict[str, Any]] = None)
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _resolve_lang(self, qs: Dict[str, List[str]]) -> Tuple[str, Optional[str]]:
             explicit = _normalize_lang((qs.get("lang") or [""])[0])
             if explicit:
-                return explicit, f"{_LANG_COOKIE}={explicit}; Path=/; SameSite=Lax"
+                return explicit, f"{_LANG_COOKIE}={explicit}; Path=/; Max-Age=31536000; SameSite=Lax"
             cookie_hdr = self.headers.get("Cookie") or ""
             if cookie_hdr:
                 jar = SimpleCookie()
@@ -4443,8 +4499,16 @@ def _make_handler(expected_token: str, runtime: Optional[Dict[str, Any]] = None)
                 if not _is_allowed_target(agent, target):
                     self._send(HTTPStatus.FORBIDDEN, b"Forbidden: target outside allowed roots", "text/plain; charset=utf-8")
                     return
-                raw_view = (qs.get("view") or ["one"])[0].strip().lower()
-                view_mode = "all" if raw_view == "all" else "one"
+                raw_view = (qs.get("view") or ["auto"])[0].strip().lower()
+                if raw_view == "all":
+                    view_mode = "all"
+                    view_is_auto = False
+                elif raw_view == "one":
+                    view_mode = "one"
+                    view_is_auto = False
+                else:
+                    view_mode = "one"
+                    view_is_auto = raw_view in ("", "auto")
                 turn_raw = (qs.get("turn") or [None])[0]
                 turn_num = None
                 if turn_raw is not None:
@@ -4453,7 +4517,16 @@ def _make_handler(expected_token: str, runtime: Optional[Dict[str, Any]] = None)
                     except ValueError:
                         turn_num = None
                 nonce = secrets.token_urlsafe(16)
-                page = _build_session_page(expected_token, agent, target, view_mode, turn_num, lang=lang, nonce=nonce).encode("utf-8")
+                page = _build_session_page(
+                    expected_token,
+                    agent,
+                    target,
+                    view_mode,
+                    turn_num,
+                    view_is_auto=view_is_auto,
+                    lang=lang,
+                    nonce=nonce,
+                ).encode("utf-8")
                 self._send(HTTPStatus.OK, page, "text/html; charset=utf-8", extra_headers=page_headers, csp_nonce=nonce)
                 return
 

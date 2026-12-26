@@ -184,19 +184,48 @@ def _extract_session_from_argv(argv: Any, agent: str) -> Optional[str]:
     return None
 
 
-def _from_resume_records(records: Any) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+def _from_resume_records(
+    records: Any,
+    fg_pid: Optional[int] = None,
+    fg_agent: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     if not isinstance(records, list) or not records:
         return None, None, None
-    chosen = None
-    for rec in records:
-        if isinstance(rec, dict) and rec.get("chosen") is True:
-            chosen = rec
-            break
-    if chosen is None and isinstance(records[0], dict):
-        chosen = records[0]
-    if not isinstance(chosen, dict):
+    dicts = [rec for rec in records if isinstance(rec, dict)]
+    if not dicts:
         return None, None, None
+
+    chosen = None
+    if isinstance(fg_pid, int) and not isinstance(fg_pid, bool):
+        for rec in dicts:
+            owner = rec.get("owner")
+            if isinstance(owner, dict) and owner.get("pid") == fg_pid:
+                chosen = rec
+                break
+    if chosen is None and fg_agent:
+        for rec in dicts:
+            if rec.get("chosen") is True and _normalize_agent(rec.get("program")) == fg_agent:
+                chosen = rec
+                break
+    if chosen is None and fg_agent:
+        for rec in dicts:
+            if _normalize_agent(rec.get("program")) == fg_agent:
+                chosen = rec
+                break
+    if chosen is None:
+        for rec in dicts:
+            if rec.get("chosen") is True:
+                chosen = rec
+                break
+    if chosen is None:
+        chosen = dicts[0]
+
     agent = _normalize_agent(chosen.get("program"))
+    if fg_agent and agent and agent != fg_agent:
+        owner = chosen.get("owner")
+        owner_pid = owner.get("pid") if isinstance(owner, dict) else None
+        if not (isinstance(fg_pid, int) and not isinstance(fg_pid, bool) and owner_pid == fg_pid):
+            return None, None, None
     cwd = chosen.get("cwd") if isinstance(chosen.get("cwd"), str) and chosen.get("cwd") else None
     sid = None
     if agent:
@@ -401,10 +430,10 @@ def _transcript_path_for(agent: str, sid: Optional[str]) -> Optional[str]:
 
 
 def _resolve_block_target(payload: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
-    agent, sid, resume_cwd = _from_resume_records(payload.get("resume_records"))
     proc = payload.get("process") if isinstance(payload.get("process"), dict) else {}
     pid = proc.get("pid") if isinstance(proc.get("pid"), int) else None
     fg_agent = _normalize_agent(proc.get("name")) or _normalize_agent(proc.get("argv0")) or _normalize_agent(proc.get("path"))
+    agent, sid, resume_cwd = _from_resume_records(payload.get("resume_records"), fg_pid=pid, fg_agent=fg_agent)
     if not agent:
         agent = fg_agent
     cwd = resume_cwd or proc.get("cwd") or payload.get("pwd")
@@ -1220,7 +1249,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             view_url = (
                 f"http://127.0.0.1:{port}/view?token={tok_q}"
                 f"&agent={urllib.parse.quote(agent)}"
-                f"&target={urllib.parse.quote(target)}&view=one"
+                f"&target={urllib.parse.quote(target)}&view=auto"
             )
             res = {"mode": "view", "agent": agent, "sid": sid, "target": target, "url": view_url}
         else:
