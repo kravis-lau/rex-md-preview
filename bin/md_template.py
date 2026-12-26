@@ -86,7 +86,7 @@ _SECRET_PATTERNS: List[Tuple[re.Pattern, Any]] = [
     ),
     (
         re.compile(
-            r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|mssql)://[^:\s/@]+:)([^@\s/\"']+)(@)",
+            r"\b((?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|amqp|mssql)://[^:\s/@]+:)(?!\[REDACTED\])([^@\s/\"']+)(@)",
             re.I,
         ),
         r"\1[REDACTED]\3",
@@ -133,17 +133,30 @@ def parse_raw_args(raw: Any) -> Any:
 
 def classify_tool(name: str) -> str:
     low = (name or "").strip().lower()
-    if low in _SHELL_TOOLS or "shell" in low or "bash" in low or low.endswith("_command"):
+    # Exact registries take precedence over substring fallbacks so e.g. search_web -> web.
+    if low in _SHELL_TOOLS:
         return "shell"
-    if low in _EDIT_TOOLS or "edit" in low or "write" in low or "patch" in low:
+    if low in _EDIT_TOOLS:
         return "edit"
-    if low in _READ_TOOLS or low.startswith("read_") or low.startswith("view_"):
+    if low in _READ_TOOLS:
         return "read"
-    if low in _SEARCH_TOOLS or "grep" in low or "glob" in low or "find" in low or "search" in low:
+    if low in _SEARCH_TOOLS:
         return "search"
-    if low in _WEB_TOOLS or "web" in low or "url" in low or "http" in low:
+    if low in _WEB_TOOLS:
         return "web"
-    if low in _AGENT_TOOLS or "agent" in low or "subagent" in low:
+    if low in _AGENT_TOOLS:
+        return "agent"
+    if "shell" in low or "bash" in low or low.endswith("_command"):
+        return "shell"
+    if "edit" in low or "write" in low or "patch" in low:
+        return "edit"
+    if low.startswith("read_") or low.startswith("view_"):
+        return "read"
+    if "grep" in low or "glob" in low or "find" in low or "search" in low:
+        return "search"
+    if "web" in low or "url" in low or "http" in low:
+        return "web"
+    if "agent" in low or "subagent" in low:
         return "agent"
     return "tool"
 
@@ -401,9 +414,7 @@ def _escape_summary(text: str) -> str:
     )
 
 
-def _render_tool_md_standard(tl: Dict[str, Any], max_output: int = 3000) -> str:
-    cat = str(tl.get("category") or "tool")
-    line = _tool_summary_line(tl)
+def _tool_payload_blocks(tl: Dict[str, Any], max_output: int = 3000) -> List[str]:
     diff = str(tl.get("diff") or "").strip()
     inp = str(tl.get("input") or "").strip()
     inp_lang = str(tl.get("lang") or "")
@@ -416,9 +427,16 @@ def _render_tool_md_standard(tl: Dict[str, Any], max_output: int = 3000) -> str:
         inner.append(fenced_block(inp, inp_lang))
     if out:
         inner.append("**Output**\n\n" + fenced_block(out, ""))
+    return inner
+
+
+def _render_tool_md_standard(tl: Dict[str, Any], max_output: int = 3000) -> str:
+    cat = str(tl.get("category") or "tool")
+    line = _tool_summary_line(tl)
+    inner = _tool_payload_blocks(tl, max_output=max_output)
 
     if not inner:
-        return f"- `{cat}` {_tool_summary_line(tl)}"
+        return f"- `{cat}` {line}"
 
     body = "\n\n".join(inner)
     return (
@@ -434,18 +452,7 @@ def _render_tool_md_obsidian(tl: Dict[str, Any], max_output: int = 3000) -> str:
     status = str(tl.get("status") or "ok")
     kind = "failure" if status == "error" else "example"
     title = f"Tool [{cat}]: {_tool_summary_line(tl)}"
-    diff = str(tl.get("diff") or "").strip()
-    inp = str(tl.get("input") or "").strip()
-    inp_lang = str(tl.get("lang") or "")
-    out = truncate_text(str(tl.get("output") or "").strip(), max_output)
-
-    inner: List[str] = []
-    if diff:
-        inner.append(fenced_block(diff, "diff"))
-    elif inp:
-        inner.append(fenced_block(inp, inp_lang))
-    if out:
-        inner.append("**Output**\n\n" + fenced_block(out, ""))
+    inner = _tool_payload_blocks(tl, max_output=max_output)
     body = "\n\n".join(inner) if inner else "_No payload_"
     return _obsidian_callout(kind, title, body, collapsed=True)
 
@@ -492,6 +499,58 @@ def _meta_pills(meta: Dict[str, Any]) -> List[str]:
     return pills
 
 
+def _scoped_meta(
+    selected: List[Tuple[int, Dict[str, Any]]],
+    meta: Dict[str, Any],
+    *,
+    scope: str = "all",
+    show_tools: bool = True,
+) -> Dict[str, Any]:
+    scoped = dict(meta)
+    if scope == "one":
+        sel_turns = [t for _, t in selected]
+        scoped["turn_count"] = len(sel_turns)
+        scoped["tool_call_count"] = sum(len(t.get("tools") or []) for t in sel_turns) if show_tools else 0
+        scoped["error_count"] = (
+            sum(1 for t in sel_turns for tl in (t.get("tools") or []) if tl.get("status") == "error")
+            if show_tools else 0
+        )
+        scoped_files: List[str] = []
+        if show_tools:
+            for t in sel_turns:
+                for tl in t.get("tools") or []:
+                    if tl.get("category") == "edit":
+                        for fp in tl.get("file_paths") or ([tl["file_path"]] if tl.get("file_path") else []):
+                            if fp and fp not in scoped_files:
+                                scoped_files.append(fp)
+        scoped["files_touched"] = scoped_files
+    elif not show_tools:
+        scoped["tool_call_count"] = 0
+        scoped["error_count"] = 0
+        scoped["files_touched"] = []
+    return scoped
+
+
+def effective_title(
+    turns: List[Dict[str, Any]],
+    meta: Dict[str, Any],
+    *,
+    scope: str = "all",
+    turn_index: Optional[int] = None,
+) -> str:
+    """Resolve display title without leaking Turn 1 prompt into single-turn auto-titled exports."""
+    raw_title = str(meta.get("title") or "").strip()
+    is_explicit = meta.get("title_explicit")
+    if scope == "one" and is_explicit is False:
+        selected = _slice_turns(turns, scope="one", turn_index=turn_index)
+        if selected:
+            prompt = (selected[-1][1].get("prompt") or "").strip()
+            if prompt:
+                return _one_line(prompt.splitlines()[0], 80)
+            return f"Turn {selected[-1][0]}"
+    return raw_title or str(meta.get("session_id") or "Agent Session").strip()
+
+
 def render_session_markdown(
     turns: List[Dict[str, Any]],
     meta: Dict[str, Any],
@@ -508,26 +567,30 @@ def render_session_markdown(
     Returns (markdown_text, redacted_secret_count).
     """
     tmpl = template if template in TEMPLATE_IDS else "standard"
-    selected = _slice_turns(turns, scope=scope, turn_index=turn_index)
-    title = str(meta.get("title") or meta.get("session_id") or "Agent Session").strip()
-    total = len(turns)
+    norm_scope = "one" if scope == "one" else "all"
+    selected = _slice_turns(turns, scope=norm_scope, turn_index=turn_index)
+    title = effective_title(turns, meta, scope=norm_scope, turn_index=turn_index)
     exported_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     if tmpl == "clean":
         show_thinking = False if include_thinking is None else bool(include_thinking)
         show_tools = False if include_tools is None else bool(include_tools)
-        out = _render_clean(selected, meta, title, total, show_thinking, show_tools)
+        scoped = _scoped_meta(selected, meta, scope=norm_scope, show_tools=show_tools)
+        out = _render_clean(selected, scoped, title, show_thinking, show_tools, scope=norm_scope)
     elif tmpl == "obsidian":
         show_thinking = True if include_thinking is None else bool(include_thinking)
         show_tools = True if include_tools is None else bool(include_tools)
-        out = _render_obsidian(selected, meta, title, total, show_thinking, show_tools)
+        scoped = _scoped_meta(selected, meta, scope=norm_scope, show_tools=show_tools)
+        out = _render_obsidian(selected, scoped, title, show_thinking, show_tools, scope=norm_scope)
     elif tmpl == "handoff":
         show_tools = True if include_tools is None else bool(include_tools)
-        out = _render_handoff(turns, selected, meta, title, exported_at, scope=scope, show_tools=show_tools)
+        scoped = _scoped_meta(selected, meta, scope=norm_scope, show_tools=show_tools)
+        out = _render_handoff(turns, selected, scoped, title, exported_at, scope=norm_scope, show_tools=show_tools)
     else:
         show_thinking = True if include_thinking is None else bool(include_thinking)
         show_tools = True if include_tools is None else bool(include_tools)
-        out = _render_standard(selected, meta, title, total, exported_at, show_thinking, show_tools)
+        scoped = _scoped_meta(selected, meta, scope=norm_scope, show_tools=show_tools)
+        out = _render_standard(selected, scoped, title, exported_at, show_thinking, show_tools, scope=norm_scope)
 
     out = out.rstrip() + "\n"
     if redact:
@@ -539,10 +602,11 @@ def _render_standard(
     selected: List[Tuple[int, Dict[str, Any]]],
     meta: Dict[str, Any],
     title: str,
-    total: int,
     exported_at: str,
     show_thinking: bool,
     show_tools: bool,
+    *,
+    scope: str = "all",
 ) -> str:
     fm = render_frontmatter([
         ("schema", "rex-session-md/v1"),
@@ -556,7 +620,9 @@ def _render_standard(
         ("started_at", meta.get("started_at")),
         ("ended_at", meta.get("ended_at")),
         ("exported_at", exported_at),
-        ("turns", total),
+        ("scope", scope if scope == "one" else None),
+        ("turn", selected[-1][0] if (scope == "one" and selected) else None),
+        ("turns", meta.get("turn_count", len(selected))),
         ("tool_calls", meta.get("tool_call_count") or None),
         ("errors", meta.get("error_count") or None),
         ("files_touched", (meta.get("files_touched") or [])[:30]),
@@ -616,9 +682,10 @@ def _render_clean(
     selected: List[Tuple[int, Dict[str, Any]]],
     meta: Dict[str, Any],
     title: str,
-    total: int,
     show_thinking: bool,
     show_tools: bool,
+    *,
+    scope: str = "all",
 ) -> str:
     fm = render_frontmatter([
         ("title", title),
@@ -626,7 +693,9 @@ def _render_clean(
         ("session_id", meta.get("session_id")),
         ("model", meta.get("model")),
         ("started_at", meta.get("started_at")),
-        ("turns", total),
+        ("scope", scope if scope == "one" else None),
+        ("turn", selected[-1][0] if (scope == "one" and selected) else None),
+        ("turns", meta.get("turn_count", len(selected))),
     ])
     parts: List[str] = [fm, "", f"# {title}"]
     for pos, (idx, t) in enumerate(selected):
@@ -652,9 +721,10 @@ def _render_obsidian(
     selected: List[Tuple[int, Dict[str, Any]]],
     meta: Dict[str, Any],
     title: str,
-    total: int,
     show_thinking: bool,
     show_tools: bool,
+    *,
+    scope: str = "all",
 ) -> str:
     agent = str(meta.get("agent") or "agent")
     cwd = str(meta.get("cwd") or "")
@@ -670,7 +740,9 @@ def _render_obsidian(
         ("model", meta.get("model")),
         ("created", meta.get("started_at")),
         ("updated", meta.get("ended_at")),
-        ("turns", total),
+        ("scope", scope if scope == "one" else None),
+        ("turn", selected[-1][0] if (scope == "one" and selected) else None),
+        ("turns", meta.get("turn_count", len(selected))),
         ("tags", ["ai-session", f"agent/{agent}"]),
     ])
     parts: List[str] = [fm, "", f"# {title}"]
@@ -704,36 +776,13 @@ def _render_obsidian(
 def _render_handoff(
     all_turns: List[Dict[str, Any]],
     selected: List[Tuple[int, Dict[str, Any]]],
-    meta: Dict[str, Any],
+    scoped_meta: Dict[str, Any],
     title: str,
     exported_at: str,
     *,
     scope: str = "all",
     show_tools: bool = True,
 ) -> str:
-    scoped_meta = dict(meta)
-    if scope == "one":
-        sel_turns = [t for _, t in selected]
-        scoped_meta["turn_count"] = len(sel_turns)
-        scoped_meta["tool_call_count"] = sum(len(t.get("tools") or []) for t in sel_turns) if show_tools else 0
-        scoped_meta["error_count"] = (
-            sum(1 for t in sel_turns for tl in (t.get("tools") or []) if tl.get("status") == "error")
-            if show_tools else 0
-        )
-        scoped_files: List[str] = []
-        if show_tools:
-            for t in sel_turns:
-                for tl in t.get("tools") or []:
-                    if tl.get("category") == "edit":
-                        for fp in tl.get("file_paths") or ([tl["file_path"]] if tl.get("file_path") else []):
-                            if fp and fp not in scoped_files:
-                                scoped_files.append(fp)
-        scoped_meta["files_touched"] = scoped_files
-    elif not show_tools:
-        scoped_meta["tool_call_count"] = 0
-        scoped_meta["error_count"] = 0
-        scoped_meta["files_touched"] = []
-
     fm_fields: List[Tuple[str, Any]] = [
         ("schema", "rex-session-handoff/v1"),
         ("title", title),
@@ -794,7 +843,14 @@ def _render_handoff(
     return "\n".join(parts)
 
 
-def export_filename(meta: Dict[str, Any], template: str = "standard") -> str:
+def export_filename(
+    meta: Dict[str, Any],
+    template: str = "standard",
+    *,
+    turns: Optional[List[Dict[str, Any]]] = None,
+    scope: str = "all",
+    turn_index: Optional[int] = None,
+) -> str:
     """Build a readable, path-safe .md filename."""
     date_prefix = ""
     started = str(meta.get("started_at") or "")
@@ -808,7 +864,10 @@ def export_filename(meta: Dict[str, Any], template: str = "standard") -> str:
         else:
             date_prefix = time.strftime("%Y-%m-%d", time.localtime())
 
-    raw_title = str(meta.get("title") or meta.get("agent") or "session")
+    if turns is not None and scope == "one":
+        raw_title = effective_title(turns, meta, scope="one", turn_index=turn_index)
+    else:
+        raw_title = str(meta.get("title") or meta.get("agent") or "session")
     slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", raw_title.lower()).strip("-_")
     slug = re.sub(r"-{2,}", "-", slug)[:48] or "session"
     sid = re.sub(r"[^A-Za-z0-9_-]", "", str(meta.get("session_id") or ""))

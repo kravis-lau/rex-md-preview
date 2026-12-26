@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-一个 [Rex](https://www.superlogical.com/rex) 插件：把当前聚焦窗格里的编码 Agent 会话（`agy`、`codex`、`claude`、`opencode`、`pi`）在浏览器中渲染为实时更新的响应式 Markdown，支持 macOS 桌面端和 Rex for iOS。
+一个 [Rex](https://www.superlogical.com/rex) 插件：把当前聚焦窗格里的编码 Agent 会话（`agy`、`codex`、`claude`、`opencode`、`pi`）在浏览器中渲染为响应式 Markdown（新内容到达时提示刷新，点击后重载），支持 macOS 桌面端和 Rex for iOS。
 
 ## 特性
 
@@ -14,10 +14,12 @@
   - **纯净对话（`clean`）**：精简 frontmatter + 纯净问答正文，体积最小。
   - **Obsidian（`obsidian`）**：带 `tags` 的 frontmatter 与原生折叠 callout。
   - **交接（`handoff`）**：零 LLM 跨端交接摘要，遵守当前轮/全会话范围及工具开关。
+  - 单轮且未显式指定标题的导出会以所选轮次生成标题与下载文件名，避免夹带首轮提问；`scope=one` 或关闭工具时会按导出范围重算统计与 `files_touched`。
   - 内置可选 **敏感信息脱敏**（`redact=1` / `--redact`），覆盖常见 API Key、引号包裹的 JSON/YAML 键、数据库连接串密码、HTTP 认证头、JWT 与私钥等，复制或下载前实时提示检测数量。
+- **偏好持久化与更新提示**：过程开关、`单轮 / 全部` 视图（仅 `view=auto` 入口自动读取，显式 `view=one` / `view=all` 优先，存储不可用时回退单轮）、导出模板、范围与 `思考 / 工具 / 脱敏` 开关均持久化到 `localStorage`。后台串行轮询仅在当前模式可见内容变化时显示提示条，点击**刷新查看**后才替换正文。
 - **默认英文、内置中文切换**：Web 界面默认 **英文（`en`）**；可在“服务状态”面板中切换为 **中文（`zh-CN`）**，也可通过 `?lang=zh-CN`（Cookie 持久化）、`REX_MD_PREVIEW_LANG` 或 `setup({ lang = "zh-CN" })` 指定。
 - **跨设备与零 Hook 解析**：通过 Rex OSC 7577（`program_resume_records`）解析会话，辅以只读 PID / `lsof` / SQLite 回退；支持经 SSH 委托远端 `open_preview.py`（使用 `${XDG_CONFIG_HOME:-$HOME/.config}/rex/plugins/rex-md-preview/bin/open_preview.py` 与 `command -v python3`），再由 `rex open --autostart=false -C <client_label> <url>` 转发回桌面 Rex 客户端打开。
-- **仅监听本地与自愈守护进程**：单例绑定 `127.0.0.1`，192-bit 随机 token（`server.json` 权限 `0600`），`fcntl.flock` 串行启动锁与 `instance.lock` 归属锁；`bin/server.py`、`bin/md_template.py`、`bin/escape_raw_html.lua`、`idle_timeout`、`pandoc` 或 `lang` 变更时自动重启（仅对经过 PID 校验的存活实例热重启复用 token，冷启动轮换新 token 且停止后不探测过期端口）。
+- **仅监听本地与自愈守护进程**：单例绑定 `127.0.0.1`，192-bit 随机 token（`server.json` 权限 `0600`），`fcntl.flock` 串行启动锁与 `instance.lock` 归属锁；`bin/server.py`、`bin/md_template.py`、`bin/escape_raw_html.lua`、`idle_timeout`、`pandoc`（含移除覆盖恢复默认）或 `lang` 变更时自动重启（仅对经过 PID 校验的存活实例热重启复用 token，冷启动轮换新 token 且停止后不探测过期端口）。显式配置的无效 `pandoc` 路径会在停止旧服务前直接报错。
 
 ## 支持的 Agent
 
@@ -101,10 +103,10 @@ Rex for iOS（`<= 1.0.4`）会读取自定义 `actions` 到命令面板，但暂
 ## 测试与卸载
 
 ```sh
-# 单元测试
+# 单元测试（安装 Node.js 时会同时运行前端 JS 行为测试；未安装时自动跳过）
 /usr/bin/python3 -m unittest discover -s tests -v
 
-# 如需同时在真实 Rex 服务中跑 Lua 分屏解析测试：
+# 如需同时在真实 Rex 服务中跑 Lua 分屏解析冒烟测试：
 REX_MD_PREVIEW_LIVE_REX_TESTS=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 卸载（仅清理插件已知文件，保留状态目录中的其他文件）

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Resolve a Rex block's coding-agent session and return its local preview URL."""
 
+import argparse
 import contextlib
 import fcntl
 import glob
@@ -443,15 +444,15 @@ def _resolve_block_target(payload: Dict[str, Any]) -> Tuple[Optional[str], Optio
     if agent and not target and pid:
         if agent == "agy":
             p_sid, p_path = _resolve_agy_from_pid(pid)
-            sid = sid or p_sid
-            target = p_path
         elif agent == "claude":
             p_sid, p_path = _resolve_claude_from_pid(pid)
-            sid = sid or p_sid
-            target = p_path
         elif agent == "codex":
             p_sid, p_path = _resolve_codex_from_pid(pid, title, cwd)
-            sid = sid or p_sid
+        else:
+            p_sid, p_path = None, None
+        if p_path:
+            # Pair the PID-confirmed session ID with its transcript path instead of retaining a stale ID.
+            sid = p_sid or sid
             target = p_path
 
     if agent == "opencode" and not target:
@@ -611,12 +612,21 @@ def _resolve_idle_timeout(idle_timeout: Optional[float]) -> Optional[float]:
     return None
 
 
-def _resolve_pandoc_path(pandoc_path: Optional[str]) -> Optional[str]:
+def _resolve_pandoc_path(pandoc_path: Optional[str]) -> str:
+    """Resolve the effective pandoc executable path, failing fast on invalid explicit overrides."""
     cand = (pandoc_path or "").strip() or os.environ.get("PANDOC_PATH", "").strip()
-    if not cand:
-        return None
-    expanded = os.path.expanduser(cand)
-    return os.path.realpath(expanded) if os.path.exists(expanded) else expanded
+    if cand:
+        expanded = os.path.expanduser(cand)
+        if not (os.path.isfile(expanded) and os.access(expanded, os.X_OK)):
+            raise RuntimeError(f"configured pandoc is not executable: {expanded}")
+        return os.path.realpath(expanded)
+    for default_cand in ("/opt/homebrew/bin/pandoc", "/usr/local/bin/pandoc"):
+        if os.path.isfile(default_cand) and os.access(default_cand, os.X_OK):
+            return os.path.realpath(default_cand)
+    found = shutil.which("pandoc")
+    if found:
+        return os.path.realpath(found)
+    raise RuntimeError("pandoc not found")
 
 
 def _normalize_lang(raw: Optional[str]) -> Optional[str]:
@@ -641,6 +651,7 @@ def _ensure_server(
     want_hash = _script_hash(SERVER_SCRIPT)
     raw_idle = _resolve_idle_timeout(idle_timeout)
     want_idle = DEFAULT_IDLE_TIMEOUT if raw_idle is None else raw_idle
+    has_pandoc_override = bool((pandoc_path or "").strip() or os.environ.get("PANDOC_PATH", "").strip())
     want_pandoc = _resolve_pandoc_path(pandoc_path)
     raw_lang = _normalize_lang(lang) if lang is not None else _normalize_lang(os.environ.get("REX_MD_PREVIEW_LANG"))
     want_lang = DEFAULT_LANG if raw_lang is None else raw_lang
@@ -652,10 +663,8 @@ def _ensure_server(
             hash_ok = health.get("script_hash") == want_hash
             cur_idle = health.get("idle_timeout")
             idle_ok = isinstance(cur_idle, (int, float)) and abs(float(cur_idle) - want_idle) < 1e-6
-            pandoc_ok = True
-            if want_pandoc is not None:
-                cur_pandoc = health.get("pandoc")
-                pandoc_ok = isinstance(cur_pandoc, str) and os.path.realpath(cur_pandoc) == want_pandoc
+            cur_pandoc = health.get("pandoc")
+            pandoc_ok = isinstance(cur_pandoc, str) and os.path.realpath(cur_pandoc) == want_pandoc
             lang_ok = (health.get("lang") or DEFAULT_LANG) == want_lang
             if hash_ok and idle_ok and pandoc_ok and lang_ok:
                 return port, token, health
@@ -673,8 +682,10 @@ def _ensure_server(
         if SERVER_SCRIPT.parent.resolve() != SCRIPT_DIR.resolve():
             prev_pp = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = f"{SCRIPT_DIR}:{prev_pp}" if prev_pp else str(SCRIPT_DIR)
-        if want_pandoc:
+        if has_pandoc_override:
             env["PANDOC_PATH"] = want_pandoc
+        else:
+            env.pop("PANDOC_PATH", None)
         env["REX_MD_PREVIEW_LANG"] = want_lang
 
         sdir = _state_dir()
@@ -866,7 +877,10 @@ def _parse_ssh_endpoint(endpoint: str) -> Tuple[str, Optional[int]]:
             or any(ch.isspace() or ord(ch) < 32 for ch in part)
         ):
             raise RuntimeError(f"unsafe ssh endpoint: {endpoint}")
-    port = parts.port
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise RuntimeError(f"invalid ssh port in endpoint: {endpoint}") from exc
     if port is not None and not (1 <= port <= 65535):
         raise RuntimeError(f"invalid ssh port in endpoint: {endpoint}")
     target = f"{user}@{host}" if user else host
@@ -1066,97 +1080,106 @@ def _export_cli(rest: List[str]) -> int:
     import md_template  # noqa: E402
     import server  # noqa: E402
 
+    def _positive_int(raw: str) -> int:
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid turn number: {raw!r}") from exc
+        if val < 1:
+            raise argparse.ArgumentTypeError(f"turn number must be >= 1, got {val}")
+        return val
+
+    parser = argparse.ArgumentParser(prog="open_preview.py export", add_help=True)
+    parser.add_argument("--agent", help="Agent name (agy|codex|claude|opencode|pi)")
+    parser.add_argument("--target", help="Transcript path or OpenCode session ID")
+    parser.add_argument("--block-json", help="Rex block JSON payload for target resolution")
+    parser.add_argument(
+        "--template", "-t",
+        type=lambda s: s.strip().lower(),
+        choices=md_template.TEMPLATE_IDS,
+        default="standard",
+    )
+    parser.add_argument(
+        "--scope",
+        type=lambda s: s.strip().lower(),
+        choices=("all", "one"),
+        default=None,
+    )
+    parser.add_argument("--turn", type=_positive_int, default=None)
+    th_group = parser.add_mutually_exclusive_group()
+    th_group.add_argument("--thinking", dest="include_thinking", action="store_true", default=None)
+    th_group.add_argument("--no-thinking", dest="include_thinking", action="store_false")
+    tl_group = parser.add_mutually_exclusive_group()
+    tl_group.add_argument("--tools", dest="include_tools", action="store_true", default=None)
+    tl_group.add_argument("--no-tools", dest="include_tools", action="store_false")
+    parser.add_argument("--redact", action="store_true", default=False)
+    parser.add_argument("-o", "--output", dest="out_path", default=None)
+
+    try:
+        ns = parser.parse_args(rest)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if ns.scope == "all" and ns.turn is not None:
+        sys.stderr.write("error: --turn cannot be combined with --scope all\n")
+        return 2
+    scope = "one" if (ns.scope == "one" or ns.turn is not None) else "all"
+
     agent: Optional[str] = None
-    target: Optional[str] = None
-    block_json: Optional[str] = None
-    template = "standard"
-    scope = "all"
-    turn_index: Optional[int] = None
-    include_thinking: Optional[bool] = None
-    include_tools: Optional[bool] = None
-    redact = False
-    out_path: Optional[str] = None
+    if ns.agent is not None:
+        norm = _normalize_agent(ns.agent)
+        if not norm:
+            sys.stderr.write(
+                f"unknown agent {ns.agent!r}; expected one of: {', '.join(sorted(SUPPORTED_AGENTS))}\n"
+            )
+            return 2
+        agent = norm
+    target: Optional[str] = ns.target
 
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok == "--agent" and i + 1 < len(rest):
-            agent = _normalize_agent(rest[i + 1]) or rest[i + 1]
-            i += 2
-        elif tok == "--target" and i + 1 < len(rest):
-            target = rest[i + 1]
-            i += 2
-        elif tok == "--block-json" and i + 1 < len(rest):
-            block_json = rest[i + 1]
-            i += 2
-        elif tok in ("--template", "-t") and i + 1 < len(rest):
-            template = rest[i + 1].strip().lower()
-            i += 2
-        elif tok == "--scope" and i + 1 < len(rest):
-            scope = rest[i + 1].strip().lower()
-            i += 2
-        elif tok == "--turn" and i + 1 < len(rest):
-            turn_index = int(rest[i + 1])
-            scope = "one"
-            i += 2
-        elif tok == "--thinking":
-            include_thinking = True
-            i += 1
-        elif tok == "--no-thinking":
-            include_thinking = False
-            i += 1
-        elif tok == "--tools":
-            include_tools = True
-            i += 1
-        elif tok == "--no-tools":
-            include_tools = False
-            i += 1
-        elif tok == "--redact":
-            redact = True
-            i += 1
-        elif tok in ("-o", "--output") and i + 1 < len(rest):
-            out_path = rest[i + 1]
-            i += 2
-        else:
-            i += 1
-
-    if block_json:
-        b_agent, _, b_target = _resolve_block_target(json.loads(block_json))
+    if ns.block_json:
+        try:
+            block_payload = json.loads(ns.block_json)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"invalid --block-json: {exc}\n")
+            return 2
+        b_agent, _, b_target = _resolve_block_target(block_payload)
         agent = agent or b_agent
         target = target or b_target
 
     if not agent or not target:
-        sys.stderr.write(
-            "usage: open_preview.py export --agent <agy|codex|claude|opencode|pi> --target <path|id> "
-            "[--template standard|clean|obsidian|handoff] [--scope all|one] [--turn N] "
-            "[--thinking|--no-thinking] [--tools|--no-tools] [--redact] [-o out.md]\n"
-        )
+        parser.print_usage(sys.stderr)
         return 2
-    if template not in md_template.TEMPLATE_IDS:
-        sys.stderr.write(f"unknown template {template!r}; expected one of: {', '.join(md_template.TEMPLATE_IDS)}\n")
-        return 2
+
+    if agent != "opencode":
+        target = os.path.expanduser(target)
     if not server._is_allowed_target(agent, target):
         sys.stderr.write(f"target rejected by transcript root whitelist: {target}\n")
+        return 1
+    if agent != "opencode" and not os.path.isfile(target):
+        sys.stderr.write(f"target transcript file does not exist: {target}\n")
         return 1
 
     turns, meta = server._load_session_full(agent, target)
     md, _ = md_template.render_session_markdown(
         turns,
         meta,
-        template=template,
+        template=ns.template,
         scope=scope,
-        turn_index=turn_index,
-        include_thinking=include_thinking,
-        include_tools=include_tools,
-        redact=redact,
+        turn_index=ns.turn,
+        include_thinking=ns.include_thinking,
+        include_tools=ns.include_tools,
+        redact=ns.redact,
     )
+    out_path = ns.out_path
     if out_path and out_path != "-":
         dir_hint = out_path.endswith("/") or out_path.endswith(os.sep) or (
             bool(os.altsep) and out_path.endswith(os.altsep)
         )
         dest = Path(out_path).expanduser()
         if dir_hint or dest.is_dir():
-            dest = dest / md_template.export_filename(meta, template)
+            dest = dest / md_template.export_filename(
+                meta, ns.template, turns=turns, scope=scope, turn_index=ns.turn
+            )
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(md, encoding="utf-8")
         sys.stdout.write(str(dest) + "\n")

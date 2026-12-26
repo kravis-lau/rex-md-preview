@@ -7,20 +7,33 @@ PLUGIN_DIR="$REX_CONFIG_DIR/plugins"
 TARGET_LINK="$PLUGIN_DIR/rex-md-preview"
 STATE_DIR="${REX_MD_PREVIEW_STATE_DIR:-$HOME/.local/state/rex-md-preview}"
 
+resolve_link_target() {
+  local link_path="$1"
+  local link_target
+  link_target="$(readlink "$link_path")"
+  local resolved_target=""
+  if [[ "$link_target" = /* ]]; then
+    resolved_target="$(cd "$(dirname "$link_target")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$link_target")" || true)"
+  else
+    resolved_target="$(cd "$(dirname "$link_path")/$(dirname "$link_target")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$link_target")" || true)"
+  fi
+  LINK_TARGET="$link_target"
+  RESOLVED_TARGET="$resolved_target"
+}
+
+if [[ "$#" -gt 1 ]] || { [[ "$#" -eq 1 ]] && [[ "$1" != "--uninstall" ]]; }; then
+  echo "Usage: $0 [--uninstall]" >&2
+  exit 2
+fi
+
 if [[ "${1:-}" == "--uninstall" ]]; then
   if [[ -L "$TARGET_LINK" ]]; then
-    link_target="$(readlink "$TARGET_LINK")"
-    resolved_target=""
-    if [[ "$link_target" = /* ]]; then
-      resolved_target="$(cd "$(dirname "$link_target")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$link_target")" || true)"
-    else
-      resolved_target="$(cd "$(dirname "$TARGET_LINK")/$(dirname "$link_target")" 2>/dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$link_target")" || true)"
-    fi
-    if [[ "$link_target" == "$REPO_DIR" || "$resolved_target" == "$REPO_DIR" ]]; then
+    resolve_link_target "$TARGET_LINK"
+    if [[ "$LINK_TARGET" == "$REPO_DIR" || "$RESOLVED_TARGET" == "$REPO_DIR" ]]; then
       rm "$TARGET_LINK"
       echo "Removed symlink $TARGET_LINK"
     else
-      echo "Preserved symlink $TARGET_LINK (points to $link_target, not $REPO_DIR)" >&2
+      echo "Preserved symlink $TARGET_LINK (points to $LINK_TARGET, not $REPO_DIR)" >&2
     fi
   elif [[ -e "$TARGET_LINK" ]]; then
     echo "Preserved non-symlink path $TARGET_LINK" >&2
@@ -45,8 +58,13 @@ fi
 
 mkdir -p "$PLUGIN_DIR"
 if [[ -L "$TARGET_LINK" ]]; then
-  ln -sfn "$REPO_DIR" "$TARGET_LINK"
-  echo "Linked $TARGET_LINK -> $REPO_DIR"
+  resolve_link_target "$TARGET_LINK"
+  if [[ "$LINK_TARGET" == "$REPO_DIR" || "$RESOLVED_TARGET" == "$REPO_DIR" ]]; then
+    echo "Already linked $TARGET_LINK -> $REPO_DIR"
+  else
+    echo "Error: $TARGET_LINK is a symlink pointing to $LINK_TARGET, not $REPO_DIR; refusing to overwrite" >&2
+    exit 1
+  fi
 elif [[ -e "$TARGET_LINK" ]]; then
   existing_real="$(cd "$TARGET_LINK" 2>/dev/null && pwd -P || true)"
   if [[ "$existing_real" == "$REPO_DIR" ]]; then

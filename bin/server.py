@@ -49,17 +49,6 @@ def _state_dir() -> Path:
     return HOME / ".local" / "state" / "rex-md-preview"
 
 
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _bundle_sha256(server_script: Path) -> str:
     """Hash server.py together with sibling md_template.py and escape_raw_html.lua."""
     h = hashlib.sha256()
@@ -117,8 +106,6 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
-STATE_DIR = _state_dir()
-SERVER_STATE_FILE = STATE_DIR / "server.json"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 OPENCODE_ID_RE = re.compile(r"^ses_[A-Za-z0-9_-]+$")
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
@@ -134,8 +121,11 @@ _SESSION_CACHE_MAX = 64
 
 def _find_pandoc() -> str:
     env_p = os.environ.get("PANDOC_PATH", "").strip()
-    if env_p and os.path.isfile(env_p):
-        return os.path.realpath(env_p)
+    if env_p:
+        expanded = os.path.expanduser(env_p)
+        if not (os.path.isfile(expanded) and os.access(expanded, os.X_OK)):
+            raise RuntimeError(f"configured pandoc is not executable: {expanded}")
+        return os.path.realpath(expanded)
     for cand in ("/opt/homebrew/bin/pandoc", "/usr/local/bin/pandoc"):
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return os.path.realpath(cand)
@@ -145,7 +135,7 @@ def _find_pandoc() -> str:
     raise RuntimeError("pandoc not found")
 
 
-PANDOC_BIN = _find_pandoc()
+PANDOC_BIN: Optional[str] = None
 
 
 def _sha16(text: str) -> str:
@@ -203,7 +193,6 @@ def _make_tool_call(
         "summary": md_template.extract_primary_arg(tool_name, raw_args),
         "status": status,
         "input": inp_body,
-        "body": inp_body,
         "lang": inp_lang,
         "output": out_clean,
         "output_lines": out_lines,
@@ -237,7 +226,6 @@ def _make_orphan_result(name: str, output: str, is_error: bool = False) -> Dict[
         "summary": "",
         "status": "error" if is_error else "ok",
         "input": "",
-        "body": out_clean,
         "lang": "",
         "output": out_clean,
         "output_lines": out_lines,
@@ -269,7 +257,9 @@ def _finalize_meta(
     turns: List[Dict[str, Any]],
     raw: Dict[str, Any],
 ) -> Dict[str, Any]:
-    title = str(raw.get("title") or "").strip()
+    raw_title = str(raw.get("title") or "").strip()
+    title_explicit = bool(raw_title)
+    title = raw_title
     if not title:
         for t in turns:
             if t.get("prompt"):
@@ -303,6 +293,7 @@ def _finalize_meta(
         "agent": agent,
         "session_id": session_id,
         "title": title,
+        "title_explicit": title_explicit,
         "model": str(raw.get("model") or "").strip(),
         "cwd": str(raw.get("cwd") or "").strip(),
         "git_branch": str(raw.get("git_branch") or "").strip(),
@@ -344,41 +335,27 @@ def _text_of(content: Any) -> str:
     return "\n".join(parts)
 
 
-def _format_tool_input(raw: Any) -> str:
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception:
-            return raw
-    if isinstance(raw, dict):
-        for k in ("CommandLine", "command", "cmd"):
-            v = raw.get(k)
-            if isinstance(v, str) and v.strip():
-                return v
-        try:
-            return json.dumps(raw, ensure_ascii=False, indent=2)
-        except Exception:
-            return str(raw)
-    return str(raw or "")
-
-
-def _read_jsonl(path: str) -> List[Dict[str, Any]]:
-    records = []
+def _iter_jsonl_dicts(path: str, max_lines: Optional[int] = None):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
+            for i, line in enumerate(f):
+                if max_lines is not None and i > max_lines:
+                    break
                 s = line.strip()
                 if not s:
                     continue
                 try:
                     obj = json.loads(s)
-                    if isinstance(obj, dict):
-                        records.append(obj)
                 except Exception:
                     continue
+                if isinstance(obj, dict):
+                    yield obj
     except OSError:
-        return []
-    return records
+        return
+
+
+def _read_jsonl(path: str) -> List[Dict[str, Any]]:
+    return list(_iter_jsonl_dicts(path))
 
 
 def _parse_agy_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -431,18 +408,13 @@ def _parse_agy_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any
                     if isinstance(c, dict):
                         name = str(c.get("name") or "tool")
                         args = c.get("args")
-                        # agy transcript.jsonl sometimes double-encodes string args
+                        # agy transcript.jsonl sometimes double-encodes structured object/array args.
+                        # Only decode JSON objects/arrays so plain strings like "1"/"2" keep string type for diffs.
                         if isinstance(args, dict):
-                            decoded = {}
-                            for k, v in args.items():
-                                if isinstance(v, str):
-                                    try:
-                                        decoded[k] = json.loads(v)
-                                    except Exception:
-                                        decoded[k] = v
-                                else:
-                                    decoded[k] = v
-                            args = decoded
+                            args = {
+                                k: md_template.parse_raw_args(v) if isinstance(v, str) else v
+                                for k, v in args.items()
+                            }
                         tool_item = _make_tool_call(name, args, pending=True)
                         t["tools"].append(tool_item)
                         pending_tools.append(tool_item)
@@ -467,11 +439,6 @@ def _parse_agy_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any
     return [t for t in turns if t["prompt"] or t["replies"]], raw_meta
 
 
-def _parse_agy(path: str) -> List[Dict[str, Any]]:
-    turns, _ = _parse_agy_with_meta(path)
-    return turns
-
-
 def _parse_claude_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     records = _read_jsonl(path)
     turns: List[Dict[str, Any]] = []
@@ -491,17 +458,17 @@ def _parse_claude_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
             raw_meta["session_id"] = d["sessionId"].strip()
         if isinstance(d.get("cwd"), str) and d["cwd"].strip() and not raw_meta.get("cwd"):
             raw_meta["cwd"] = d["cwd"].strip()
+        if d.get("type") == "summary" and isinstance(d.get("summary"), str) and d["summary"].strip():
+            raw_meta["title"] = d["summary"].strip()[:80]
+
+        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+            continue
         if isinstance(d.get("gitBranch"), str) and d["gitBranch"].strip():
             raw_meta["git_branch"] = d["gitBranch"].strip()
         if isinstance(d.get("version"), str) and d["version"].strip():
             raw_meta["cli_version"] = d["version"].strip()
-        if d.get("type") == "summary" and isinstance(d.get("summary"), str) and d["summary"].strip():
-            raw_meta["title"] = d["summary"].strip()[:80]
-        elif isinstance(d.get("aiTitle"), str) and d["aiTitle"].strip():
+        if isinstance(d.get("aiTitle"), str) and d["aiTitle"].strip():
             raw_meta["title"] = d["aiTitle"].strip()[:80]
-
-        if d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
-            continue
         m = d.get("message")
         if not isinstance(m, dict) or m.get("isMeta"):
             continue
@@ -563,11 +530,6 @@ def _parse_claude_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
                         tool_by_id[tid] = tool_item
                     t["tools"].append(tool_item)
     return [t for t in turns if t["prompt"] or t["replies"]], raw_meta
-
-
-def _parse_claude(path: str) -> List[Dict[str, Any]]:
-    turns, _ = _parse_claude_with_meta(path)
-    return turns
 
 
 def _parse_codex_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -662,11 +624,6 @@ def _parse_codex_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, A
     return [t for t in turns if t["prompt"] or t["replies"]], raw_meta
 
 
-def _parse_codex(path: str) -> List[Dict[str, Any]]:
-    turns, _ = _parse_codex_with_meta(path)
-    return turns
-
-
 def _parse_pi_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     records = _read_jsonl(path)
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -682,8 +639,6 @@ def _parse_pi_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
             if iso and not raw_meta.get("started_at"):
                 raw_meta["started_at"] = iso
             continue
-        if d.get("type") == "model_change" and isinstance(d.get("modelId"), str) and d["modelId"].strip():
-            raw_meta["model"] = d["modelId"].strip()
         if d.get("id"):
             by_id[str(d["id"])] = d
             last = d
@@ -762,11 +717,6 @@ def _parse_pi_with_meta(path: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]
             elif body.strip():
                 t["tools"].append(_make_orphan_result(str(m.get("toolName") or "tool"), body, is_error=is_err))
     return [t for t in turns if t["prompt"] or t["replies"]], raw_meta
-
-
-def _parse_pi(path: str) -> List[Dict[str, Any]]:
-    turns, _ = _parse_pi_with_meta(path)
-    return turns
 
 
 def _opencode_db_path() -> Path:
@@ -947,11 +897,6 @@ def _parse_opencode_with_meta(ses_id: str) -> Tuple[List[Dict[str, Any]], Dict[s
     return [t for t in turns if t["prompt"] or t["replies"]], raw_meta
 
 
-def _parse_opencode(ses_id: str) -> Tuple[List[Dict[str, Any]], str, float]:
-    turns, raw_meta = _parse_opencode_with_meta(ses_id)
-    return turns, str(raw_meta.get("title") or ses_id), float(raw_meta.get("mtime") or 0.0)
-
-
 def _is_allowed_target(agent: str, target: str) -> bool:
     if agent == "opencode":
         return bool(OPENCODE_ID_RE.match(target))
@@ -1094,13 +1039,23 @@ def _discover_recent_sessions(limit: int = 40) -> List[Dict[str, Any]]:
                 for tbl in ("session_v2", "session"):
                     if tbl not in tables:
                         continue
-                    for row_id, row_title, row_dir, row_upd in conn.execute(
-                        f"SELECT id, title, directory, time_updated FROM {tbl} ORDER BY time_updated DESC LIMIT 20"
-                    ).fetchall():
+                    try:
+                        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                        sel_cols = ["id", "title", "time_updated"]
+                        if "directory" in cols:
+                            sel_cols.append("directory")
+                        rows = conn.execute(
+                            f"SELECT {', '.join(sel_cols)} FROM {tbl} ORDER BY time_updated DESC LIMIT 20"
+                        ).fetchall()
+                    except sqlite3.Error:
+                        continue
+                    for row in rows:
+                        rec = dict(zip(sel_cols, row))
+                        row_id = rec.get("id")
                         if not isinstance(row_id, str) or row_id in seen_oc or not OPENCODE_ID_RE.match(row_id):
                             continue
                         seen_oc.add(row_id)
-                        ts = float(row_upd or 0)
+                        ts = float(rec.get("time_updated") or 0)
                         if ts > 1e12:
                             ts /= 1000.0
                         if ts >= cutoff:
@@ -1108,8 +1063,8 @@ def _discover_recent_sessions(limit: int = 40) -> List[Dict[str, Any]]:
                                 "agent": "opencode",
                                 "target": row_id,
                                 "sid": row_id,
-                                "title": (row_title or row_id)[:80],
-                                "cwd": row_dir or "",
+                                "title": (rec.get("title") or row_id)[:80],
+                                "cwd": rec.get("directory") or "",
                                 "mtime": ts,
                             })
             finally:
@@ -1137,43 +1092,31 @@ def _discover_recent_sessions(limit: int = 40) -> List[Dict[str, Any]]:
 
 
 def _quick_title(agent: str, path: str, fallback: str) -> str:
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for i, line in enumerate(f):
-                if i > 120:
-                    break
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    d = json.loads(s)
-                except Exception:
-                    continue
-                if agent == "agy" and d.get("type") == "USER_INPUT":
-                    raw = d.get("content") or ""
-                    m = USER_REQ_RE.search(raw)
-                    t = (m.group(1) if m else raw).strip()
-                    if t:
-                        return t.splitlines()[0][:80]
-                elif agent == "claude" and d.get("type") == "user" and not d.get("isMeta") and not d.get("isSidechain") and not d.get("isCompactSummary"):
-                    msg = d.get("message") or {}
-                    t = _clean_md(_text_of(msg.get("content")))
-                    if t:
-                        return t.splitlines()[0][:80]
-                elif agent == "codex" and d.get("type") == "response_item":
-                    p = d.get("payload") or {}
-                    if p.get("type") == "message" and p.get("role") == "user":
-                        t = _clean_md(_text_of(p.get("content")))
-                        if t and not t.startswith("# AGENTS.md") and not t.startswith("<environment_context>"):
-                            return t.splitlines()[0][:80]
-                elif agent == "pi" and d.get("type") == "message":
-                    msg = d.get("message") or {}
-                    if msg.get("role") == "user":
-                        t = _clean_md(_text_of(msg.get("content")))
-                        if t:
-                            return t.splitlines()[0][:80]
-    except OSError:
-        pass
+    for d in _iter_jsonl_dicts(path, max_lines=120):
+        if agent == "agy" and d.get("type") == "USER_INPUT":
+            raw = d.get("content") if isinstance(d.get("content"), str) else ""
+            m = USER_REQ_RE.search(raw)
+            t = (m.group(1) if m else raw).strip()
+            if t:
+                return t.splitlines()[0][:80]
+        elif agent == "claude" and d.get("type") == "user" and not d.get("isMeta") and not d.get("isSidechain") and not d.get("isCompactSummary"):
+            msg = d.get("message")
+            if isinstance(msg, dict):
+                t = _clean_md(_text_of(msg.get("content")))
+                if t:
+                    return t.splitlines()[0][:80]
+        elif agent == "codex" and d.get("type") == "response_item":
+            p = d.get("payload")
+            if isinstance(p, dict) and p.get("type") == "message" and p.get("role") == "user":
+                t = _clean_md(_text_of(p.get("content")))
+                if t and not t.startswith("# AGENTS.md") and not t.startswith("<environment_context>"):
+                    return t.splitlines()[0][:80]
+        elif agent == "pi" and d.get("type") == "message":
+            msg = d.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                t = _clean_md(_text_of(msg.get("content")))
+                if t:
+                    return t.splitlines()[0][:80]
     return fallback[:40]
 
 
@@ -1406,10 +1349,12 @@ def _render_markdown(md_text: str) -> str:
             return hit[1]
     if not _ESCAPE_LUA_FILTER.is_file():
         raise RuntimeError(f"missing Pandoc Lua filter: {_ESCAPE_LUA_FILTER}")
+    pandoc_bin = PANDOC_BIN or _find_pandoc()
+    succeeded = False
     try:
         res = subprocess.run(
             [
-                PANDOC_BIN,
+                pandoc_bin,
                 "--sandbox",
                 "--lua-filter",
                 str(_ESCAPE_LUA_FILTER),
@@ -1424,7 +1369,11 @@ def _render_markdown(md_text: str) -> str:
             stderr=subprocess.PIPE,
             timeout=10,
         )
-        out = res.stdout.decode("utf-8", errors="replace") if res.returncode == 0 else "<pre>" + html.escape(md_text) + "</pre>"
+        if res.returncode == 0:
+            out = res.stdout.decode("utf-8", errors="replace")
+            succeeded = True
+        else:
+            out = "<pre>" + html.escape(md_text) + "</pre>"
     except Exception:
         out = "<pre>" + html.escape(md_text) + "</pre>"
 
@@ -1437,12 +1386,14 @@ def _render_markdown(md_text: str) -> str:
     # Defense-in-depth HTML/MathML sanitizer (balances tags, blocks remote images, checks URLs/classes).
     out = _sanitize_html(out)
 
-    with _CACHE_LOCK:
-        if len(_RENDER_CACHE) >= _RENDER_CACHE_MAX:
-            oldest = sorted(_RENDER_CACHE.items(), key=lambda kv: kv[1][0])[:64]
-            for k, _ in oldest:
-                _RENDER_CACHE.pop(k, None)
-        _RENDER_CACHE[key] = (time.time(), out)
+    # Cache only successful renders so transient Pandoc failures recover on retry.
+    if succeeded:
+        with _CACHE_LOCK:
+            if len(_RENDER_CACHE) >= _RENDER_CACHE_MAX:
+                oldest = sorted(_RENDER_CACHE.items(), key=lambda kv: kv[1][0])[:64]
+                for k, _ in oldest:
+                    _RENDER_CACHE.pop(k, None)
+            _RENDER_CACHE[key] = (time.time(), out)
     return out
 
 
@@ -1452,7 +1403,6 @@ _ICON_PATHS = {
     "right": "M9.5 5.5 16 12l-6.5 6.5",
     "up": "M5.5 14.5 12 8l6.5 6.5",
     "down": "M5.5 9.5 12 16l6.5-6.5",
-    "close": "M6 6l12 12M18 6 6 18",
     "process": "M13 3 5 13.5h6L10.500 21l8.500-10.500h-6z",
     "share": "M12 15V3.5M8 7l4-4 4 4M8 10.500H6.500A1.500 1.500 0 0 0 5 12v7a1.500 1.500 0 0 0 1.500 1.500h11A1.500 1.500 0 0 0 19 19v-7a1.500 1.500 0 0 0-1.500-1.500H16",
     "search": "M10.500 4a6.500 6.500 0 1 0 0 13 6.500 6.500 0 0 0 0-13zM15.500 15.500 20 20",
@@ -1466,7 +1416,6 @@ def _icon(name: str) -> str:
     return f'<svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="{_ICON_PATHS[name]}"/></svg>'
 
 
-_SUPPORTED_LANGS = ("en", "zh-CN")
 _LANG_COOKIE = "rex_md_preview_lang"
 
 _I18N: Dict[str, Dict[str, str]] = {
@@ -1483,6 +1432,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "copy": "Copy",
         "copied_code": "Copied code",
         "copied_resume": "Copied resume command",
+        "copy_failed": "Copy failed",
         "tmpl_desc_standard": "YAML frontmatter + TOC + collapsible thinking, paired tool calls & unified diffs (recommended)",
         "tmpl_desc_clean": "Minimal frontmatter + pure Q&A text for compact sharing or handing to another LLM",
         "tmpl_desc_obsidian": "Obsidian frontmatter + tags + native collapsible callouts ([!abstract]- / [!example]-)",
@@ -1538,6 +1488,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "tmpl_handoff": "Handoff",
         "scope_group": "Scope",
         "scope_one": "Current turn",
+        "scope_last": "Last turn",
         "scope_all": "Full session",
         "opt_thinking": "Thinking",
         "opt_tools": "Tools & diffs",
@@ -1593,6 +1544,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "copy": "复制",
         "copied_code": "已复制代码",
         "copied_resume": "已复制恢复命令",
+        "copy_failed": "复制失败",
         "tmpl_desc_standard": "YAML Frontmatter + 目录 + 可折叠思考 / 配对工具调用 / Unified Diff（默认推荐）",
         "tmpl_desc_clean": "精简 Frontmatter + 纯净问答正文，体积最小，适合分享或喂给其他 LLM",
         "tmpl_desc_obsidian": "Obsidian 专用 Frontmatter + Tags + 原生 Callout 折叠块（[!abstract]- / [!example]-）",
@@ -1648,6 +1600,7 @@ _I18N: Dict[str, Dict[str, str]] = {
         "tmpl_handoff": "交接",
         "scope_group": "范围",
         "scope_one": "当前轮",
+        "scope_last": "最后一轮",
         "scope_all": "整个会话",
         "opt_thinking": "思考",
         "opt_tools": "工具与 Diff",
@@ -1720,7 +1673,7 @@ def _js_i18n_json(lang: str) -> str:
     keys = (
         "locale", "no_match", "copy_md_table", "copied_md_table", "copy_tsv_table",
         "copied_tsv_table", "copy_column", "copied_column", "copy", "copied_code",
-        "copied_resume", "tmpl_desc_standard", "tmpl_desc_clean", "tmpl_desc_obsidian",
+        "copied_resume", "copy_failed", "tmpl_desc_standard", "tmpl_desc_clean", "tmpl_desc_obsidian",
         "tmpl_desc_handoff", "preview_truncated", "preview_stats", "redacted_count",
         "secrets_detected", "preview_failed", "copied_template", "sessions_load_failed",
         "stop_server", "confirm_stop", "stopped", "stop_failed", "svc_status",
@@ -2433,7 +2386,6 @@ input[type="checkbox"]:checked::after { transform: translateX(20px); }
 .btn-primary { background: var(--blue); color: #fff; }
 .btn-primary:disabled { opacity: 0.45; cursor: default; }
 .btn-secondary { background: var(--fill); color: var(--blue); }
-.btn-secondary.disabled { opacity: 0.45; pointer-events: none; }
 .search-input {
   width: 100%;
   height: var(--h-bar);
@@ -2552,7 +2504,6 @@ input::placeholder { font-size: 14px; }
   animation: fade-in 0.2s ease;
 }
 .page-skel .skel { margin-bottom: 14px; }
-@keyframes fade-in { from { opacity: 0; } }
 
 /* Cross-fade between turns and sessions instead of a white/black reload flash */
 @view-transition { navigation: auto; }
@@ -2884,8 +2835,8 @@ PAGE_JS = r"""
         lines.push('| ' + rows[0].join(' | ') + ' |');
         lines.push('| ' + rows[0].map(() => '---').join(' | ') + ' |');
         for (let i = 1; i < rows.length; i++) lines.push('| ' + rows[i].join(' | ') + ' |');
-        await copyText(lines.join('\n'));
-        showToast(t('copied_md_table'));
+        const ok = await copyText(lines.join('\n'));
+        showToast(t(ok ? 'copied_md_table' : 'copy_failed'));
       });
 
       const btnTsv = document.createElement('button');
@@ -2897,8 +2848,8 @@ PAGE_JS = r"""
         const rows = Array.from(table.querySelectorAll('tr')).map((tr) =>
           Array.from(tr.children).map((c) => cellText(c).replace(/\t/g, ' ')).join('\t')
         );
-        await copyText(rows.join('\n'));
-        showToast(t('copied_tsv_table'));
+        const ok = await copyText(rows.join('\n'));
+        showToast(t(ok ? 'copied_tsv_table' : 'copy_failed'));
       });
 
       actions.appendChild(btnMd);
@@ -2959,7 +2910,11 @@ PAGE_JS = r"""
             .map((td) => cellText(td))
             .filter((v) => v.length > 0);
           if (!vals.length) return;
-          await copyText(vals.join('\n'));
+          const ok = await copyText(vals.join('\n'));
+          if (!ok) {
+            showToast(t('copy_failed'));
+            return;
+          }
           const targets = [th, ...bodyRows.map((tr) => tr.children[colIdx]).filter(Boolean)];
           targets.forEach((el) => el.classList.add('col-flash'));
           setTimeout(() => targets.forEach((el) => el.classList.remove('col-flash')), 450);
@@ -2994,8 +2949,8 @@ PAGE_JS = r"""
       btn.className = 'mini-btn';
       btn.textContent = t('copy');
       btn.addEventListener('click', async () => {
-        await copyText(code ? code.textContent : pre.textContent);
-        showToast(t('copied_code'));
+        const ok = await copyText(code ? code.textContent : pre.textContent);
+        showToast(t(ok ? 'copied_code' : 'copy_failed'));
       });
       bar.appendChild(label);
       bar.appendChild(btn);
@@ -3040,8 +2995,8 @@ PAGE_JS = r"""
     resumeBtn.addEventListener('click', async () => {
       const cmd = resumeBtn.getAttribute('data-cmd') || '';
       if (!cmd) return;
-      await copyText(cmd);
-      showToast(t('copied_resume'));
+      const ok = await copyText(cmd);
+      showToast(t(ok ? 'copied_resume' : 'copy_failed'));
     });
   }
 
@@ -3388,7 +3343,11 @@ PAGE_JS = r"""
       mdCopyAction.disabled = true;
       mdCopyAction.addEventListener('click', async () => {
         if (mdCopyAction.disabled || !previewReady) return;
-        await copyText(lastRenderedMd);
+        const ok = await copyText(lastRenderedMd);
+        if (!ok) {
+          showToast(t('copy_failed'));
+          return;
+        }
         const name = mdSheet.querySelector('[data-tmpl="' + curTemplate + '"]').textContent;
         showToast(t('copied_template', { name }));
         closeMd();
@@ -3855,14 +3814,11 @@ def _render_tool_html(tl: Dict[str, Any], lang: str = "en") -> str:
         sections.append(f'<div class="step-section-label">{html.escape(_tr(lang, "step_input"))}</div><pre>' + html.escape(inp) + "</pre>")
     if out:
         sections.append(f'<div class="step-section-label">{html.escape(_tr(lang, "step_output"))}</div><pre>' + html.escape(out) + "</pre>")
-    if not sections and tl.get("body"):
-        sections.append("<pre>" + html.escape(str(tl["body"])) + "</pre>")
     return f'<details class="{cls}">{head}{"".join(sections)}</details>'
 
 
-def _render_turn_html(turn: Dict[str, Any], idx: int, total: int, show_divider: bool, lang: str = "en") -> Tuple[str, str]:
+def _render_turn_html(turn: Dict[str, Any], idx: int, show_divider: bool, lang: str = "en") -> str:
     parts: List[str] = []
-    raw_md_parts: List[str] = []
     turn_label = _tr(lang, "turn_label", idx=idx)
     if show_divider and not turn.get("prompt"):
         stamp = f" · {turn['timestamp']}" if turn.get("timestamp") else ""
@@ -3878,7 +3834,6 @@ def _render_turn_html(turn: Dict[str, Any], idx: int, total: int, show_divider: 
             + html.escape(turn["prompt"])
             + "</div></div>"
         )
-        raw_md_parts.append("> " + "\n> ".join(turn["prompt"].splitlines()))
 
     # Thinking & paired tools (hidden unless toggled via topbar process button)
     proc_items: List[str] = []
@@ -3900,11 +3855,10 @@ def _render_turn_html(turn: Dict[str, Any], idx: int, total: int, show_divider: 
     reply_md = "\n\n".join(turn.get("replies") or [])
     if reply_md:
         parts.append('<div class="md">' + _render_markdown(reply_md) + "</div>")
-        raw_md_parts.append(reply_md)
     else:
         parts.append(f'<div class="md"><p class="empty"><em>{html.escape(_tr(lang, "empty_reply"))}</em></p></div>')
 
-    return f'<section class="turn" id="turn-{idx}">' + "".join(parts) + "</section>", "\n\n".join(raw_md_parts)
+    return f'<section class="turn" id="turn-{idx}">' + "".join(parts) + "</section>"
 
 
 def _render_session_header_html(meta: Dict[str, Any], total: int, view_mode: str, link_fn: Any, lang: str = "en") -> str:
@@ -4003,9 +3957,10 @@ def _render_toc_modal_html(turns: List[Dict[str, Any]], cur_idx: int, view_mode:
     )
 
 
-def _render_md_sheet_html(total: int, resume_cmd: str = "", lang: str = "en") -> str:
+def _render_md_sheet_html(total: int, resume_cmd: str = "", lang: str = "en", view_mode: str = "one") -> str:
     if total == 0:
         return ""
+    scope_one_label = _tr(lang, "scope_last" if view_mode == "all" else "scope_one")
     resume_html = ""
     if resume_cmd:
         resume_html = (
@@ -4028,7 +3983,7 @@ def _render_md_sheet_html(total: int, resume_cmd: str = "", lang: str = "en") ->
         "</div>"
         '<p class="tmpl-desc" id="tmpl-desc"></p>'
         f'<div class="segmented" role="group" aria-label="{html.escape(_tr(lang, "scope_group"))}">'
-        f'<button type="button" data-scope="one">{html.escape(_tr(lang, "scope_one"))}</button>'
+        f'<button type="button" data-scope="one">{html.escape(scope_one_label)}</button>'
         f'<button type="button" data-scope="all">{html.escape(_tr(lang, "scope_all"))}</button>'
         "</div>"
         '<div class="opt-row">'
@@ -4086,7 +4041,6 @@ def _build_session_page(
 ) -> str:
     turns, meta = _load_session_full(agent, target)
     title = str(meta.get("title") or "")
-    mtime = float(meta.get("mtime") or 0.0)
     total = len(turns)
     tok_q = urllib.parse.quote(token)
     tgt_q = urllib.parse.quote(target)
@@ -4106,15 +4060,14 @@ def _build_session_page(
         body_html = f'<p class="empty">{html.escape(_tr(lang, "no_messages"))}</p>'
         cur_idx = 0
     elif view_mode == "all":
-        chunks = []
-        for i, t in enumerate(turns, 1):
-            h, _ = _render_turn_html(t, i, total, show_divider=True, lang=lang)
-            chunks.append(h)
-        body_html = "".join(chunks)
+        body_html = "".join(
+            _render_turn_html(t, i, show_divider=True, lang=lang)
+            for i, t in enumerate(turns, 1)
+        )
         cur_idx = total
     else:
         cur_idx = total if turn_param is None else max(1, min(total, turn_param))
-        body_html, _ = _render_turn_html(turns[cur_idx - 1], cur_idx, total, show_divider=False, lang=lang)
+        body_html = _render_turn_html(turns[cur_idx - 1], cur_idx, show_divider=False, lang=lang)
 
     prev_cls = "" if cur_idx > 1 else " disabled"
     next_cls = "" if cur_idx < total else " disabled"
@@ -4135,8 +4088,6 @@ def _build_session_page(
     export_base_url = f"/api/export.md?token={tok_q}&agent={ag_q}&target={tgt_q}"
     sessions_href = f"/sessions?token={tok_q}"
     meta_json = json.dumps({
-        "mtime": mtime,
-        "turnCount": total,
         "stateUrl": state_url,
         "exportBaseUrl": export_base_url,
         "viewMode": view_mode,
@@ -4168,7 +4119,8 @@ def _build_session_page(
             "</div>"
         )
     toc_modal_html = _render_toc_modal_html(turns, cur_idx, view_mode, link, lang=lang)
-    md_sheet_html = _render_md_sheet_html(total, str(meta.get("resume_command") or "").strip(), lang=lang)
+    md_sheet_html = _render_md_sheet_html(total, str(meta.get("resume_command") or "").strip(), lang=lang, view_mode=view_mode)
+    share_disabled_attr = " disabled" if total == 0 else ""
 
     return f"""<!doctype html>
 <html lang="{html.escape(_tr(lang, "html_lang"))}">
@@ -4187,7 +4139,7 @@ def _build_session_page(
     {turn_nav_html}
     <div class="tb-group tb-trail">
       <button type="button" class="pill-btn" id="btn-process" title="{html.escape(_tr(lang, "toggle_process"))}" aria-label="{html.escape(_tr(lang, "toggle_process"))}" aria-pressed="false">{_icon("process")}</button>
-      <button type="button" class="pill-btn" id="btn-copy-md" title="{html.escape(_tr(lang, "share"))}" aria-label="{html.escape(_tr(lang, "share"))}">{_icon("share")}</button>
+      <button type="button" class="pill-btn" id="btn-copy-md" title="{html.escape(_tr(lang, "share"))}" aria-label="{html.escape(_tr(lang, "share"))}"{share_disabled_attr}>{_icon("share")}</button>
     </div>
   </div>
 </nav>
@@ -4455,7 +4407,9 @@ def _make_handler(expected_token: str, runtime: Optional[Dict[str, Any]] = None)
                 else:
                     final_md = raw_md
                     secrets_found = md_template.count_potential_secrets(raw_md)
-                filename = md_template.export_filename(meta, tmpl)
+                filename = md_template.export_filename(
+                    meta, tmpl, turns=turns, scope=scope, turn_index=turn_num
+                )
 
                 if fmt == "json":
                     payload = json.dumps(
@@ -4720,6 +4674,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             except Exception:
                 pass
 
+        global PANDOC_BIN
+        PANDOC_BIN = _find_pandoc()
         script_hash = _bundle_sha256(Path(__file__).resolve())
         now_wall = time.time()
         now_mono = time.monotonic()

@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A [Rex](https://www.superlogical.com/rex) plugin that opens the focused block's coding-agent session (`agy`, `codex`, `claude`, `opencode`, `pi`) as responsive, live-updating rendered Markdown in your browser — on desktop and Rex for iOS.
+A [Rex](https://www.superlogical.com/rex) plugin that opens the focused block's coding-agent session (`agy`, `codex`, `claude`, `opencode`, `pi`) as responsive rendered Markdown in your browser — with update prompts when new content arrives — on desktop and Rex for iOS.
 
 ## Features
 
@@ -17,9 +17,11 @@ A [Rex](https://www.superlogical.com/rex) plugin that opens the focused block's 
   - **Clean (`clean`)**: compact frontmatter + pure User/Assistant dialogue (minimal token footprint for sharing or feeding to another LLM).
   - **Obsidian (`obsidian`)**: vault-ready frontmatter with `tags` and native collapsible callouts (`> [!abstract]-`, `> [!example]-`, `> [!failure]-`).
   - **Handoff (`handoff`)**: zero-LLM cross-agent resume brief (Session Snapshot, Files Touched, Key Commands & Edits, User Requests Timeline, Latest Exchange).
+  - Single-turn auto-titled exports derive the title and download filename from the selected turn (never leaking Turn 1's prompt), and scoped exports (`scope=one` or `tools=0`) recompute counts and `files_touched` for the exported slice.
   - Built-in optional **secret redaction** (`redact=1` / `--redact`) with live detection count before copying or downloading `.md`.
 - **Responsive Session Viewer (English default, Chinese included)**:
   - Defaults to **English** (`en`); switch anytime to **Chinese** (`zh-CN`) from the Server Status sheet, via `?lang=zh-CN`, or by setting `lang = "zh-CN"` in `setup()`.
+  - Persists reading and export preferences in `localStorage` across sessions: process toggle, `Single / All` view choice (applied on `view=auto` entry links while explicit `view=one` / `view=all` always win and blocked storage falls back to `one`), export template, scope, and `thinking` / `tools` / `redact` checkboxes. Background polling shows an update banner when relevant content changes and reloads only when you click **Refresh**.
   - iOS: floating translucent toolbar (sessions drawer, turn stepper `‹ 8 / 12 ›` opening the turn list, process toggle, share sheet with export and resume command) over a large-title header with a `Single / All` segmented control and safe-area bottom padding.
   - macOS (fine pointer): unified window toolbar, denser controls, and centered dialogs. System colors in light and dark mode.
   - Prompts render as trailing message bubbles; thinking and tool calls as an inset grouped list; export and turn list as bottom sheets with drag-to-dismiss gestures and focus management.
@@ -32,7 +34,7 @@ A [Rex](https://www.superlogical.com/rex) plugin that opens the focused block's 
 - **Zero agent hooks required**: resolves the focused block's session via Rex OSC 7577 (`program_resume_records`) with read-only PID / `lsof` / SQLite fallbacks.
 - **Local-only & self-healing singleton daemon**:
   - Single managed server bound to `127.0.0.1` with a 192-bit random token (`0600` atomic state file), lifetime `instance.lock` ownership, and strict transcript root whitelist.
-  - Serialized startup via kernel `fcntl.flock` lock (`server.lock`), `SIGHUP`-immune, graceful `SIGTERM` shutdown, and automatic restart when `bin/server.py`, `bin/md_template.py`, `bin/escape_raw_html.lua`, `idle_timeout`, `pandoc`, or `lang` changes (preserving the port and token only across verified live restarts; cold starts rotate the token).
+  - Serialized startup via kernel `fcntl.flock` lock (`server.lock`), `SIGHUP`-immune, graceful `SIGTERM` shutdown, and automatic restart when `bin/server.py`, `bin/md_template.py`, `bin/escape_raw_html.lua`, `idle_timeout`, `pandoc` (including removing an override to restore the default), or `lang` changes (preserving the port and token only across verified live restarts; cold starts rotate the token). Invalid explicit `pandoc` paths fail fast before stopping a running daemon.
   - Activity-aware idle auto-exit (default 60 minutes without HTTP activity; configurable via `idle_timeout`, set `0` to stay resident).
   - Standalone `--foreground` debug runs stay completely isolated from the managed daemon's `server.json`.
 
@@ -150,7 +152,11 @@ See [SECURITY.md](SECURITY.md) for the threat model and vulnerability reporting 
 ## Test
 
 ```sh
+# Unit & integration tests (Node.js runs the client JS behavior tests; skipped otherwise)
 /usr/bin/python3 -m unittest discover -s tests -v
+
+# Include live Rex server Lua smoke check
+REX_MD_PREVIEW_LIVE_REX_TESTS=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
 ## Uninstall

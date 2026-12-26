@@ -6,7 +6,7 @@
 
 Key defenses:
 - Loopback binding (`127.0.0.1`) with a 192-bit random bearer token stored in `~/.local/state/rex-md-preview/server.json` (`0600`). Cold starts always rotate the token, and stopped state clears `token` and `pid` so stale ports are never probed.
-- Health checks and termination verify that `state.pid` and `health.pid` match and belong to this server script (`_pid_is_our_server`) before probing or signaling.
+- Health checks verify `state.pid` belongs to this server script (`_pid_is_our_server`) before probing `/api/health`, and then confirm `health.pid == state.pid`. Stop requests prefer a verified `health.pid`, or fall back to `state.pid` only when `_pid_is_our_server(state.pid)` passes.
 - Transcript root whitelist enforced on `/view`, `/api/state`, `/api/export.md`, and CLI `export`.
 - Pandoc invoked with `--sandbox` and `bin/escape_raw_html.lua` (converting raw HTML blocks and inlines to escaped text), followed by an allowlist HTML/MathML sanitizer that balances tags, strips untrusted classes/IDs, rejects unsafe URL schemes (`javascript:`, `vbscript:`, `data:`, etc.), and converts remote images to clickable links instead of auto-loading them.
 - Per-response CSP nonces (`img-src 'self' data:`), `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY`.

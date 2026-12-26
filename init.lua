@@ -207,6 +207,12 @@ local function ios_shown_block(ctx, deps)
     return ctx.block_id
   end
   if #owned_panes > 0 then
+    if active_win then
+      local active_focused = win_focused[active_win]
+      if active_focused and owned_set[active_focused] then
+        return active_focused
+      end
+    end
     local wid = block_win[owned_panes[1]]
     local focused = wid and win_focused[wid]
     if focused and owned_set[focused] then
@@ -271,7 +277,7 @@ function M.setup(opts)
     return decoded
   end
 
-  local function open_via_helper(ctx, payload)
+  local function open_via_helper(ctx, payload, client)
     local remote_server = (ctx and type(ctx.server) == "string" and ctx.server ~= "") and ctx.server or nil
     if remote_server then
       payload.return_url = true
@@ -305,7 +311,9 @@ function M.setup(opts)
       }
     end
 
-    local client = inspect_client(ctx and ctx.client_id)
+    if client == nil then
+      client = inspect_client(ctx and ctx.client_id)
+    end
     local is_app = client and client.info and client.info.kind == "app"
     local is_ios = client and client.info and client.info.platform == "ios"
 
@@ -367,8 +375,9 @@ function M.setup(opts)
       end
       local is_remote = type(ctx.server) == "string" and ctx.server ~= ""
       local block_id = ctx.block_id
+      local client = nil
       if not is_remote then
-        local client = inspect_client(ctx.client_id)
+        client = inspect_client(ctx.client_id)
         local is_ios = client and client.info and client.info.platform == "ios"
         block_id = is_ios and ios_shown_block(ctx) or ctx.block_id
       end
@@ -392,7 +401,7 @@ function M.setup(opts)
         pwd = pwd_res and pwd_res.pwd or nil,
         title = title_res and title_res.title or nil,
         resume_records = resume and resume.records or nil,
-      })
+      }, client)
     end,
   })
 

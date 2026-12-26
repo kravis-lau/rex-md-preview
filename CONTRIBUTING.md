@@ -8,7 +8,7 @@ Requirements:
 - macOS with Rex (for live plugin testing)
 - Python 3.9+ (zero pip dependencies)
 - Pandoc (`brew install pandoc`)
-- Optional: Node.js (to syntax-check embedded JS) and ShellCheck (to lint `install.sh`)
+- Optional: Node.js (to syntax-check embedded JS and run the client JS behavior tests) and ShellCheck (to lint `install.sh`)
 
 ## Repository Layout
 
@@ -22,14 +22,17 @@ Requirements:
 ## Verification Before Opening a PR
 
 ```sh
-# 1. Unit & integration tests (set REX_MD_PREVIEW_LIVE_REX_TESTS=1 to include live Rex Lua checks)
+# 1. Unit & integration tests
+#    - Runs offline Lua checks automatically when `lua` or `pandoc lua` is available.
+#    - Runs client JS behavior tests when `node` is available (skipped otherwise).
+#    - Set REX_MD_PREVIEW_LIVE_REX_TESTS=1 to include the live Rex Lua smoke check.
 python3 -m unittest discover -s tests -v
 
 # 2. Byte-compile check
 python3 -m py_compile bin/server.py bin/open_preview.py bin/md_template.py tests/test_preview.py
 
-# 3. Embedded JavaScript syntax check
-python3 -B -c "import sys; sys.path.insert(0, 'bin'); import server; open('/tmp/rex_preview_check.js', 'w', encoding='utf-8').write(server.PAGE_JS)" && node --check /tmp/rex_preview_check.js && rm -f /tmp/rex_preview_check.js
+# 3. Embedded JavaScript syntax check (stdin, no temp file needed)
+python3 -B -c "import sys; sys.path.insert(0, 'bin'); import server; print(server.PAGE_JS)" | node --check -
 
 # 4. Installer lint
 bash -n install.sh
