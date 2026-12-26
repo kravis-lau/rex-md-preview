@@ -33,7 +33,7 @@
 
 - **宿主与桌面客户端**：macOS（已安装 [Rex](https://www.superlogical.com/rex) CLI）。Linux 尚未测试；原生 Windows 客户端暂不支持（`bin/open_preview.py` 依赖 POSIX `fcntl`）。
 - Python 3.9+（零第三方 pip 依赖）
-- [Pandoc](https://pandoc.org/)（`brew install pandoc`）
+- [Pandoc](https://pandoc.org/) 3.11+（`brew install pandoc`；默认输出 MathML，已在 3.15 验证，早期版本如 3.1.12.2 会输出 `<span class="math inline">` 而非 `<math>`）
 
 ## 安装与配置
 

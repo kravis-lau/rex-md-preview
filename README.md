@@ -50,7 +50,7 @@ A [Rex](https://www.superlogical.com/rex) plugin that opens the focused block's 
 
 - **Host & desktop client**: macOS with [Rex](https://www.superlogical.com/rex) (`rex` CLI on host). The managed daemon, `lsof` fallback, local `open` fallback, and POSIX SSH delegation are tested on macOS. Linux is untested; native Windows clients are not yet supported (`bin/open_preview.py` requires POSIX `fcntl`).
 - Python 3.9+ (macOS built-in `/usr/bin/python3` works out of the box, zero pip dependencies)
-- [Pandoc](https://pandoc.org/) (`brew install pandoc`)
+- [Pandoc](https://pandoc.org/) 3.11+ (`brew install pandoc`; default MathML HTML5 output, tested with 3.15 — older versions such as 3.1.12.2 emit `<span class="math inline">` instead of `<math>`)
 
 ## Install
 

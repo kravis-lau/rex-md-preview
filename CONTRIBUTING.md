@@ -7,7 +7,7 @@ Thanks for your interest in contributing to `rex-md-preview`!
 Requirements:
 - macOS with Rex (for live plugin testing)
 - Python 3.9+ (zero pip dependencies)
-- Pandoc (`brew install pandoc`)
+- Pandoc 3.11+ (`brew install pandoc`; tested with 3.15 for default MathML output)
 - Optional: Node.js (to syntax-check embedded JS and run the client JS behavior tests) and ShellCheck (to lint `install.sh`)
 
 ## Repository Layout
